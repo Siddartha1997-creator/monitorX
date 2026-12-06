@@ -4,6 +4,7 @@ dist/
 .env
 .env.*
 !.env.example
+src/secrets.h
 *.zip
 __pycache__/
 .DS_Store
