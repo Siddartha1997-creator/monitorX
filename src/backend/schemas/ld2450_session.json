@@ -1,0 +1,48 @@
+{
+  "name": "ld2450_session",
+  "description": "Device metadata and batched LD2450 radar frame payload columns",
+  "columns": [
+    {
+      "key": "device_id",
+      "type": "varchar",
+      "size": 64,
+      "required": true
+    },
+    {
+      "key": "frames",
+      "type": "text",
+      "required": false
+    },
+    {
+      "key": "target_count",
+      "type": "integer",
+      "min": 0,
+      "max": 3,
+      "required": false
+    },
+    {
+      "key": "uptime_ms",
+      "type": "integer",
+      "min": 0,
+      "required": false
+    },
+    {
+      "key": "wifi_rssi",
+      "type": "integer",
+      "min": -127,
+      "max": 0,
+      "required": false
+    },
+    {
+      "key": "firmware_version",
+      "type": "varchar",
+      "size": 32,
+      "required": false
+    },
+    {
+      "key": "recorded_at",
+      "type": "datetime",
+      "required": false
+    }
+  ]
+}
