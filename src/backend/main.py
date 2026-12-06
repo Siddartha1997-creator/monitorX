@@ -1,13 +1,20 @@
+from datetime import datetime
+from email.parser import BytesParser
+from email.policy import default as email_policy
 import hmac
 import json
 import os
 from pathlib import Path
+import re
 import traceback
 import urllib.error
 import urllib.request
 
 
-SCHEMAS_DIR = Path(__file__).resolve().parent / "schemas"
+BASE_DIR = Path(__file__).resolve().parent
+SCHEMAS_DIR = BASE_DIR / "schemas"
+SAMPLES_DIR = BASE_DIR / "samples"
+ISO_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")
 
 COLUMN_SPECS = {
     "varchar": ("varchar", ("key", "size", "required", "default", "array", "encrypt")),
@@ -33,7 +40,7 @@ def _get_env(name: str, *fallbacks: str) -> str:
 
 
 def _parse_json_body(req, allow_empty: bool = False):
-    """Safely extract a JSON object from Appwrite's request object."""
+    """Safely extract parsed JSON from Appwrite's request object."""
     try:
         body_json = getattr(req, "body_json", None)
     except Exception:
@@ -55,6 +62,38 @@ def _parse_json_body(req, allow_empty: bool = False):
     return json.loads(raw_body)
 
 
+def _extract_uploaded_json(req, req_headers: dict):
+    """Parse JSON from either a standard JSON request body or a multipart/form-data file upload."""
+    content_type = req_headers.get("content-type", "")
+    if "multipart/form-data" not in content_type.lower():
+        return _parse_json_body(req, allow_empty=False), "request_body"
+
+    raw_bytes = getattr(req, "body_binary", None)
+    if raw_bytes is None:
+        raw_text = getattr(req, "body_text", None)
+        if raw_text is None:
+            raw_text = getattr(req, "body", None) or ""
+        raw_bytes = raw_text.encode("utf-8") if isinstance(raw_text, str) else bytes(raw_text)
+
+    header_bytes = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    message = BytesParser(policy=email_policy).parsebytes(header_bytes + raw_bytes)
+    if not message.is_multipart():
+        raise ValueError("Invalid multipart/form-data payload")
+
+    selected_part = None
+    for part in message.iter_parts():
+        if part.get_param("name", header="content-disposition") == "file" or part.get_filename():
+            selected_part = part
+            break
+
+    if selected_part is None:
+        raise ValueError("Multipart upload missing a JSON file field")
+
+    payload_bytes = selected_part.get_payload(decode=True) or b""
+    filename = selected_part.get_filename() or "uploaded.json"
+    return json.loads(payload_bytes.decode("utf-8")), Path(filename).name
+
+
 def _appwrite_request(method: str, url: str, project_id: str, api_key: str, payload: dict | None = None):
     """Send a JSON request to Appwrite and return (status_code, parsed_body)."""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -72,23 +111,31 @@ def _appwrite_request(method: str, url: str, project_id: str, api_key: str, payl
         return resp.status, parsed
 
 
+def _resolve_repo_json_file(entry: str, search_dirs: tuple[Path, ...]) -> Path:
+    """Resolve a JSON filename strictly inside allowed repository directories."""
+    filename = Path(str(entry)).name
+    if not filename.endswith(".json"):
+        filename = f"{filename}.json"
+
+    for directory in search_dirs:
+        if not directory.is_dir():
+            continue
+        candidate = (directory / filename).resolve()
+        if candidate.parent == directory.resolve() and candidate.is_file():
+            return candidate
+
+    raise ValueError(f"Unknown JSON file: {entry}")
+
+
 def _load_schema_columns(requested_files: list | None = None) -> list[tuple[str, dict]]:
-    """Load column definitions from JSON files in SCHEMAS_DIR."""
+    """Load explicit column definitions from JSON files in SCHEMAS_DIR."""
     if not SCHEMAS_DIR.is_dir():
         raise RuntimeError(f"Schemas directory not found: {SCHEMAS_DIR}")
 
     if requested_files is not None:
         if not isinstance(requested_files, list) or not requested_files:
             raise ValueError("'files' must be a non-empty list of schema filenames")
-        schema_paths = []
-        for entry in requested_files:
-            filename = Path(str(entry)).name
-            if not filename.endswith(".json"):
-                filename = f"{filename}.json"
-            path = (SCHEMAS_DIR / filename).resolve()
-            if path.parent != SCHEMAS_DIR.resolve() or not path.is_file():
-                raise ValueError(f"Unknown schema file: {entry}")
-            schema_paths.append(path)
+        schema_paths = [_resolve_repo_json_file(entry, (SCHEMAS_DIR,)) for entry in requested_files]
     else:
         schema_paths = sorted(SCHEMAS_DIR.glob("*.json"))
 
@@ -104,6 +151,112 @@ def _load_schema_columns(requested_files: list | None = None) -> list[tuple[str,
         for col in file_cols:
             columns.append((path.name, col))
     return columns
+
+
+def _is_iso_datetime(value: str) -> bool:
+    """Return True if value looks like an ISO-8601 timestamp string."""
+    if len(value) > 64 or not ISO_DATETIME_RE.match(value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
+
+
+def _infer_primitive_spec(key: str, value) -> dict:
+    """Infer an Appwrite TablesDB column definition from a single JSON value."""
+    if value is None:
+        return {"key": key, "type": "varchar", "size": 255, "required": False, "_nullable": True}
+    if isinstance(value, bool):
+        return {"key": key, "type": "boolean", "required": False}
+    if isinstance(value, int):
+        return {"key": key, "type": "integer", "required": False}
+    if isinstance(value, float):
+        return {"key": key, "type": "float", "required": False}
+    if isinstance(value, str):
+        if _is_iso_datetime(value):
+            return {"key": key, "type": "datetime", "required": False}
+        if len(value) > 255:
+            return {"key": key, "type": "text", "required": False}
+        return {"key": key, "type": "varchar", "size": max(255, min(len(value) * 2, 16384)), "required": False}
+    if isinstance(value, dict):
+        return {"key": key, "type": "text", "required": False}
+    if isinstance(value, list):
+        if not value:
+            return {"key": key, "type": "text", "required": False}
+        elem_specs = [_infer_primitive_spec(key, item) for item in value]
+        if any(s.get("array") or s["type"] == "text" for s in elem_specs):
+            return {"key": key, "type": "text", "required": False}
+        elem_types = {s["type"] for s in elem_specs if not s.get("_nullable")}
+        if not elem_types:
+            return {"key": key, "type": "varchar", "size": 255, "required": False, "array": True}
+        if elem_types <= {"integer", "float"}:
+            merged_type = "float" if "float" in elem_types else "integer"
+            return {"key": key, "type": merged_type, "required": False, "array": True}
+        if len(elem_types) == 1:
+            spec = dict(next(s for s in elem_specs if not s.get("_nullable")))
+            if spec["type"] == "varchar":
+                spec["size"] = max(s.get("size", 255) for s in elem_specs)
+            spec["array"] = True
+            return spec
+        return {"key": key, "type": "text", "required": False}
+
+    return {"key": key, "type": "varchar", "size": 255, "required": False}
+
+
+def _merge_inferred_specs(first: dict, second: dict) -> dict:
+    """Combine inferred column definitions across multiple sample JSON objects."""
+    if first.get("_nullable"):
+        return second
+    if second.get("_nullable"):
+        return first
+    if first["type"] == second["type"]:
+        merged = dict(first)
+        if "size" in merged and "size" in second:
+            merged["size"] = max(merged["size"], second["size"])
+        if first.get("array") != second.get("array"):
+            return {"key": first["key"], "type": "text", "required": False}
+        return merged
+    if {first["type"], second["type"]} == {"integer", "float"} and first.get("array") == second.get("array"):
+        merged = {"key": first["key"], "type": "float", "required": False}
+        if first.get("array"):
+            merged["array"] = True
+        return merged
+    if {first["type"], second["type"]} <= {"varchar", "text"}:
+        return {"key": first["key"], "type": "text", "required": False}
+    return {"key": first["key"], "type": "text", "required": False}
+
+
+def _columns_from_json_payload(payload, source: str) -> list[tuple[str, dict]]:
+    """Extract explicit columns or infer columns from a sample JSON object/array."""
+    if isinstance(payload, dict) and isinstance(payload.get("columns"), list):
+        return [(source, col) for col in payload["columns"]]
+
+    if isinstance(payload, dict):
+        records = [payload]
+    elif isinstance(payload, list) and payload and all(isinstance(item, dict) for item in payload):
+        records = payload
+    else:
+        raise ValueError("JSON payload must be an object, a non-empty list of objects, or contain a 'columns' array")
+
+    inferred: dict[str, dict] = {}
+    for record in records:
+        for raw_key, value in record.items():
+            key = str(raw_key).strip()
+            if not key or key.startswith("$"):
+                continue
+            spec = _infer_primitive_spec(key, value)
+            inferred[key] = _merge_inferred_specs(inferred[key], spec) if key in inferred else spec
+
+    if not inferred:
+        raise ValueError("No valid fields found in JSON payload")
+
+    entries = []
+    for spec in inferred.values():
+        spec.pop("_nullable", None)
+        entries.append((source, spec))
+    return entries
 
 
 def _build_column_payload(col: dict) -> tuple[str, dict]:
@@ -142,21 +295,16 @@ def _fetch_existing_keys(base_url: str, project_id: str, api_key: str) -> set[st
         return set()
 
 
-def _handle_schema_sync(context, body: dict, endpoint: str, project_id: str, database_id: str, table_id: str, api_key: str):
-    """Create all missing LD2450 columns on the target Appwrite table from schema JSON files."""
-    requested_files = body.get("files") if isinstance(body, dict) else None
-    inline_columns = body.get("columns") if isinstance(body, dict) else None
-
-    try:
-        if inline_columns is not None:
-            if not isinstance(inline_columns, list):
-                raise ValueError("'columns' must be a JSON array")
-            column_entries = [("inline", col) for col in inline_columns]
-        else:
-            column_entries = _load_schema_columns(requested_files)
-    except ValueError as exc:
-        return context.res.json({"error": str(exc)}, 400)
-
+def _provision_columns(
+    context,
+    column_entries: list[tuple[str, dict]],
+    endpoint: str,
+    project_id: str,
+    database_id: str,
+    table_id: str,
+    api_key: str,
+):
+    """Create missing columns in Appwrite TablesDB and return (response_dict, http_status)."""
     base_url = f"{endpoint}/tablesdb/{database_id}/tables/{table_id}"
     existing_keys = _fetch_existing_keys(base_url, project_id, api_key)
 
@@ -201,10 +349,45 @@ def _handle_schema_sync(context, body: dict, endpoint: str, project_id: str, dat
         "failed": failed,
     }
     if failed and not created and not skipped:
-        return context.res.json(result, failed[0].get("status", 500))
+        return result, failed[0].get("status", 500)
     if failed:
-        return context.res.json(result, 207)
-    return context.res.json(result, 201 if created else 200)
+        return result, 207
+    return result, 201 if created else 200
+
+
+def _handle_schema_sync(context, body: dict, endpoint: str, project_id: str, database_id: str, table_id: str, api_key: str):
+    """Create all missing LD2450 columns on the target Appwrite table from schema JSON files."""
+    requested_files = body.get("files") if isinstance(body, dict) else None
+    inline_columns = body.get("columns") if isinstance(body, dict) else None
+
+    try:
+        if inline_columns is not None:
+            if not isinstance(inline_columns, list):
+                raise ValueError("'columns' must be a JSON array")
+            column_entries = [("inline", col) for col in inline_columns]
+        else:
+            column_entries = _load_schema_columns(requested_files)
+    except ValueError as exc:
+        return context.res.json({"error": str(exc)}, 400)
+
+    result, status = _provision_columns(context, column_entries, endpoint, project_id, database_id, table_id, api_key)
+    return context.res.json(result, status)
+
+
+def _handle_columns_from_json(context, req_headers: dict, endpoint: str, project_id: str, database_id: str, table_id: str, api_key: str):
+    """Create columns from an uploaded JSON file, raw JSON sample/schema payload, or repo JSON file."""
+    try:
+        payload, source = _extract_uploaded_json(context.req, req_headers)
+        if isinstance(payload, dict) and set(payload.keys()) == {"file"} and isinstance(payload["file"], str):
+            file_path = _resolve_repo_json_file(payload["file"], (SCHEMAS_DIR, SAMPLES_DIR))
+            source = file_path.name
+            payload = json.loads(file_path.read_text(encoding="utf-8"))
+        column_entries = _columns_from_json_payload(payload, source)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return context.res.json({"error": f"Invalid JSON input: {exc}"}, 400)
+
+    result, status = _provision_columns(context, column_entries, endpoint, project_id, database_id, table_id, api_key)
+    return context.res.json(result, status)
 
 
 def _handle_ingest(context, body: dict, endpoint: str, project_id: str, database_id: str, table_id: str, api_key: str):
@@ -231,7 +414,7 @@ def _handle_ingest(context, body: dict, endpoint: str, project_id: str, database
 
 
 def main(context):
-    """Route authenticated ESP32 ingestion and LD2450 schema sync requests."""
+    """Route authenticated ESP32 ingestion, schema sync, and JSON-to-columns requests."""
     try:
         req_headers = {
             str(k).lower(): str(v)
@@ -247,15 +430,6 @@ def main(context):
             return context.res.json({"error": "Method not allowed"}, 405)
 
         path = (getattr(context.req, "path", None) or "/").rstrip("/") or "/"
-        is_schema_sync = path in {"/schema/sync", "/columns/sync"}
-
-        try:
-            body = _parse_json_body(context.req, allow_empty=is_schema_sync)
-        except (ValueError, TypeError, json.JSONDecodeError):
-            return context.res.json({"error": "Invalid JSON"}, 400)
-
-        if not isinstance(body, dict):
-            return context.res.json({"error": "JSON body must be an object"}, 400)
 
         endpoint = _get_env("APPWRITE_ENDPOINT", "APPWRITE_FUNCTION_API_ENDPOINT").rstrip("/")
         project_id = _get_env("APPWRITE_PROJECT_ID", "APPWRITE_FUNCTION_PROJECT_ID")
@@ -268,13 +442,25 @@ def main(context):
                 500,
             )
 
+        if path in {"/columns/from-json", "/schema/from-json"}:
+            return _handle_columns_from_json(context, req_headers, endpoint, project_id, database_id, table_id, api_key)
+
+        is_schema_sync = path in {"/schema/sync", "/columns/sync"}
+        if not is_schema_sync and path not in {"/", "/ingest", "/rows"}:
+            return context.res.json({"error": f"Not found: {path}"}, 404)
+
+        try:
+            body = _parse_json_body(context.req, allow_empty=is_schema_sync)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return context.res.json({"error": "Invalid JSON"}, 400)
+
+        if not isinstance(body, dict):
+            return context.res.json({"error": "JSON body must be an object"}, 400)
+
         if is_schema_sync:
             return _handle_schema_sync(context, body, endpoint, project_id, database_id, table_id, api_key)
 
-        if path in {"/", "/ingest", "/rows"}:
-            return _handle_ingest(context, body, endpoint, project_id, database_id, table_id, api_key)
-
-        return context.res.json({"error": f"Not found: {path}"}, 404)
+        return _handle_ingest(context, body, endpoint, project_id, database_id, table_id, api_key)
 
     except RuntimeError as exc:
         if hasattr(context, "error"):
