@@ -63,7 +63,7 @@ def main(context):
         project_id = _get_env("APPWRITE_PROJECT_ID", "APPWRITE_FUNCTION_PROJECT_ID")
         database_id = _get_env("APPWRITE_DATABASE_ID")
         table_id = _get_env("APPWRITE_TABLE_ID", "APPWRITE_COLLECTION_ID")
-        api_key = req_headers.get("x-appwrite-key") or os.environ.get("APPWRITE_API_KEY")
+        api_key = os.environ.get("APPWRITE_API_KEY") or req_headers.get("x-appwrite-key")
         if not api_key:
             return context.res.json(
                 {"error": "Missing Appwrite API key: enable rows.write scope or set APPWRITE_API_KEY"},
