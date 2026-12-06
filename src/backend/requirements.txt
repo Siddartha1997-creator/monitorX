@@ -1,0 +1,1 @@
+# Uses Python standard library (urllib) only — no external packages required.
