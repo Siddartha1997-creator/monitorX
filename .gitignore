@@ -1,3 +1,9 @@
 .pio/
 .esp32fw/
 dist/
+.env
+.env.*
+!.env.example
+*.zip
+__pycache__/
+.DS_Store
