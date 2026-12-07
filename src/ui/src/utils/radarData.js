@@ -1,0 +1,226 @@
+export const DEFAULTS = {
+  mode: "function",
+  functionUrl: "https://monitorx.sgp.appwrite.run/rows",
+  readSecret: "",
+  appwriteEndpoint: "https://sgp.cloud.appwrite.io/v1",
+  projectId: "6b14ff3e0017609d4a02",
+  databaseId: "6b1501790037f8095c02",
+  tableId: "6b1501dd001a9ac98983",
+  deviceId: "",
+  pollMs: 2000,
+  staleSec: 20
+};
+
+const STORAGE_KEY = "monitorx_radar_cfg_v1";
+
+export function loadConfig() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? { ...DEFAULTS, ...JSON.parse(raw) } : { ...DEFAULTS };
+  } catch {
+    return { ...DEFAULTS };
+  }
+}
+
+export function saveConfig(cfg) {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+}
+
+export function parseFrames(rawFrames) {
+  if (!rawFrames) return [];
+  if (Array.isArray(rawFrames)) return rawFrames;
+  if (typeof rawFrames === "string") {
+    try {
+      const parsed = JSON.parse(rawFrames);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export function extractTargetFromRow(row) {
+  const frames = parseFrames(row.frames);
+  const lastValidFrame = [...frames]
+    .reverse()
+    .find((f) => f && f.v !== false && (f.x !== undefined || f.y !== undefined));
+
+  const hasCoords =
+    row.x_mm !== null &&
+    row.x_mm !== undefined &&
+    row.y_mm !== null &&
+    row.y_mm !== undefined;
+
+  const x = hasCoords ? Number(row.x_mm) : lastValidFrame ? Number(lastValidFrame.x ?? 0) : null;
+  const y = hasCoords ? Number(row.y_mm) : lastValidFrame ? Number(lastValidFrame.y ?? 0) : null;
+
+  let valid = false;
+  if (row.target_valid === true) {
+    valid = true;
+  } else if (row.target_valid === false) {
+    valid = false;
+  } else if (x !== null && y !== null && y > 0) {
+    valid = true;
+  } else if (lastValidFrame) {
+    valid = true;
+  }
+
+  const distMm =
+    row.distance_mm !== null && row.distance_mm !== undefined
+      ? Number(row.distance_mm)
+      : x !== null && y !== null
+        ? Math.hypot(x, y)
+        : lastValidFrame?.d ?? 0;
+
+  return {
+    id: row.$id || row.id || "",
+    createdAt: row.$createdAt || row.recorded_at || new Date().toISOString(),
+    deviceId: row.device_id || "radar_1",
+    valid,
+    x: x ?? 0,
+    y: y ?? 0,
+    speed:
+      row.speed_cms !== null && row.speed_cms !== undefined
+        ? Number(row.speed_cms)
+        : lastValidFrame?.s ?? 0,
+    distanceMm: distMm,
+    servoAngle:
+      row.servo_angle !== null && row.servo_angle !== undefined
+        ? Number(row.servo_angle)
+        : lastValidFrame?.a ?? 90,
+    targetCount:
+      row.target_count !== null && row.target_count !== undefined
+        ? Number(row.target_count)
+        : valid
+          ? 1
+          : 0,
+    rssi: row.wifi_rssi !== null && row.wifi_rssi !== undefined ? Number(row.wifi_rssi) : null,
+    frames
+  };
+}
+
+export function buildTrailFromRows(rows) {
+  const points = [];
+  for (const row of rows.slice(0, 6)) {
+    const frames = parseFrames(row.frames);
+    if (frames.length) {
+      for (const f of frames) {
+        if (f && f.v !== false && typeof f.x === "number" && typeof f.y === "number" && f.y > 0) {
+          points.push({ x: f.x, y: f.y });
+        }
+      }
+    } else {
+      const target = extractTargetFromRow(row);
+      if (target.valid && target.y > 0) {
+        points.push({ x: target.x, y: target.y });
+      }
+    }
+  }
+  return points.slice(-40);
+}
+
+export function generateDemoRow() {
+  const t = Date.now() / 1000;
+  const x = Math.round(Math.sin(t * 0.7) * 1650);
+  const y = Math.round(2300 + Math.cos(t * 0.45) * 1100);
+  const dist = Math.hypot(x, y);
+  const angle = Math.round(180 - ((x + 3000) / 6000) * 180);
+
+  const demoFrames = [];
+  for (let i = 10; i >= 0; i--) {
+    const dt = t - i * 0.25;
+    demoFrames.push({
+      t: Math.round(dt * 1000),
+      v: true,
+      x: Math.round(Math.sin(dt * 0.7) * 1650),
+      y: Math.round(2300 + Math.cos(dt * 0.45) * 1100),
+      s: Math.round(Math.cos(dt * 0.7) * 65),
+      a: angle
+    });
+  }
+
+  return {
+    $id: `demo-${Date.now()}`,
+    $createdAt: new Date().toISOString(),
+    device_id: "radar_demo",
+    target_valid: true,
+    target_count: 1,
+    x_mm: x,
+    y_mm: y,
+    speed_cms: demoFrames[demoFrames.length - 1].s,
+    distance_mm: dist,
+    servo_angle: angle,
+    wifi_rssi: -49,
+    frames: JSON.stringify(demoFrames)
+  };
+}
+
+export async function fetchRadarRows(cfg) {
+  let url;
+  const headers = {};
+
+  if (cfg.mode === "appwrite") {
+    const base = cfg.appwriteEndpoint.replace(/\/+$/, "");
+    const params = new URLSearchParams();
+    params.append("queries[]", JSON.stringify({ method: "orderDesc", attribute: "$createdAt" }));
+    params.append("queries[]", JSON.stringify({ method: "limit", values: [20] }));
+    if (cfg.deviceId.trim()) {
+      params.append(
+        "queries[]",
+        JSON.stringify({ method: "equal", attribute: "device_id", values: [cfg.deviceId.trim()] })
+      );
+    }
+    url = `${base}/tablesdb/${cfg.databaseId}/tables/${cfg.tableId}/rows?${params.toString()}`;
+    headers["X-Appwrite-Project"] = cfg.projectId;
+  } else {
+    const parsed = new URL(cfg.functionUrl);
+    parsed.searchParams.set("limit", "20");
+    if (cfg.deviceId.trim()) {
+      parsed.searchParams.set("device_id", cfg.deviceId.trim());
+    }
+    url = parsed.toString();
+    if (cfg.readSecret.trim()) {
+      headers["x-read-secret"] = cfg.readSecret.trim();
+    }
+  }
+
+  const res = await fetch(url, { headers, cache: "no-store" });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || data.message || `HTTP ${res.status}`);
+  }
+  return Array.isArray(data.rows) ? data.rows : [];
+}
+
+export function formatAge(ms) {
+  if (!ms) return "—";
+  const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ${sec % 60}s ago`;
+  return `${Math.floor(min / 60)}h ${min % 60}m ago`;
+}
+
+export function playSonarPing(audioCtxRef) {
+  try {
+    audioCtxRef.current =
+      audioCtxRef.current || new (window.AudioContext || window.webkitAudioContext)();
+    const ctx = audioCtxRef.current;
+    if (ctx.state === "suspended") ctx.resume();
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(1180, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(680, ctx.currentTime + 0.18);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.24);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.25);
+  } catch {
+    // Ignore Web Audio autoplay restrictions until user interacts
+  }
+}

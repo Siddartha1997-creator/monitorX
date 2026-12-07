@@ -1,6 +1,8 @@
 .pio/
 .esp32fw/
 dist/
+node_modules/
+dev-dist/
 .env
 .env.*
 !.env.example
