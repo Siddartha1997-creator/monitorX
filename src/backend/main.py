@@ -8,7 +8,20 @@ from pathlib import Path
 import re
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
+
+
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, x-device-secret, x-read-secret",
+}
+
+
+def _json_res(context, payload: dict, status: int = 200):
+    """Return a JSON response with CORS headers."""
+    return context.res.json(payload, status, CORS_HEADERS)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -368,10 +381,10 @@ def _handle_schema_sync(context, body: dict, endpoint: str, project_id: str, dat
         else:
             column_entries = _load_schema_columns(requested_files)
     except ValueError as exc:
-        return context.res.json({"error": str(exc)}, 400)
+        return _json_res(context, {"error": str(exc)}, 400)
 
     result, status = _provision_columns(context, column_entries, endpoint, project_id, database_id, table_id, api_key)
-    return context.res.json(result, status)
+    return _json_res(context, result, status)
 
 
 def _handle_columns_from_json(context, req_headers: dict, endpoint: str, project_id: str, database_id: str, table_id: str, api_key: str):
@@ -384,10 +397,51 @@ def _handle_columns_from_json(context, req_headers: dict, endpoint: str, project
             payload = json.loads(file_path.read_text(encoding="utf-8"))
         column_entries = _columns_from_json_payload(payload, source)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
-        return context.res.json({"error": f"Invalid JSON input: {exc}"}, 400)
+        return _json_res(context, {"error": f"Invalid JSON input: {exc}"}, 400)
 
     result, status = _provision_columns(context, column_entries, endpoint, project_id, database_id, table_id, api_key)
-    return context.res.json(result, status)
+    return _json_res(context, result, status)
+
+
+def _handle_list_rows(context, req_headers: dict, endpoint: str, project_id: str, database_id: str, table_id: str, api_key: str):
+    """Fetch recent LD2450 rows from Appwrite TablesDB for the radar UI."""
+    read_secret = os.environ.get("READ_SECRET")
+    if read_secret:
+        provided = req_headers.get("x-read-secret") or req_headers.get("x-device-secret", "")
+        if not hmac.compare_digest(provided, read_secret):
+            return _json_res(context, {"error": "Unauthorized"}, 401)
+
+    query = getattr(context.req, "query", None) or {}
+    try:
+        limit = int(query.get("limit", 25))
+    except (TypeError, ValueError):
+        limit = 25
+    limit = max(1, min(limit, 100))
+
+    queries = [
+        json.dumps({"method": "orderDesc", "attribute": "$createdAt"}),
+        json.dumps({"method": "limit", "values": [limit]}),
+    ]
+    device_id = query.get("device_id")
+    if device_id:
+        queries.append(json.dumps({"method": "equal", "attribute": "device_id", "values": [str(device_id)]}))
+
+    qs = urllib.parse.urlencode([("queries[]", q) for q in queries])
+    url = f"{endpoint}/tablesdb/{database_id}/tables/{table_id}/rows?{qs}"
+
+    try:
+        status, data = _appwrite_request("GET", url, project_id, api_key)
+        rows = data.get("rows") or []
+        return _json_res(context, {"ok": True, "total": data.get("total", len(rows)), "rows": rows}, status)
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        if hasattr(context, "error"):
+            context.error(f"Appwrite GET HTTP {exc.code}: {err_body}")
+        return _json_res(context, {"error": err_body}, exc.code)
+    except urllib.error.URLError as exc:
+        if hasattr(context, "error"):
+            context.error(f"Appwrite connection error: {exc.reason}")
+        return _json_res(context, {"error": f"Upstream connection error: {exc.reason}"}, 502)
 
 
 def _handle_ingest(context, body: dict, endpoint: str, project_id: str, database_id: str, table_id: str, api_key: str):
@@ -401,35 +455,30 @@ def _handle_ingest(context, body: dict, endpoint: str, project_id: str, database
             api_key,
             {"rowId": "unique()", "data": body},
         )
-        return context.res.json({"ok": True}, status)
+        return _json_res(context, {"ok": True}, status)
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
         if hasattr(context, "error"):
             context.error(f"Appwrite HTTP {exc.code}: {err_body}")
-        return context.res.json({"error": err_body}, exc.code)
+        return _json_res(context, {"error": err_body}, exc.code)
     except urllib.error.URLError as exc:
         if hasattr(context, "error"):
             context.error(f"Appwrite connection error: {exc.reason}")
-        return context.res.json({"error": f"Upstream connection error: {exc.reason}"}, 502)
+        return _json_res(context, {"error": f"Upstream connection error: {exc.reason}"}, 502)
 
 
 def main(context):
-    """Route authenticated ESP32 ingestion, schema sync, and JSON-to-columns requests."""
+    """Route authenticated ESP32 ingestion, schema sync, JSON-to-columns, and UI read requests."""
     try:
         req_headers = {
             str(k).lower(): str(v)
             for k, v in (getattr(context.req, "headers", None) or {}).items()
         }
-        device_secret = _get_env("DEVICE_SECRET")
-        provided_secret = req_headers.get("x-device-secret", "")
-        if not hmac.compare_digest(provided_secret, device_secret):
-            return context.res.json({"error": "Unauthorized"}, 401)
-
-        method = getattr(context.req, "method", None)
-        if method and method.upper() != "POST":
-            return context.res.json({"error": "Method not allowed"}, 405)
-
+        method = (getattr(context.req, "method", None) or "POST").upper()
         path = (getattr(context.req, "path", None) or "/").rstrip("/") or "/"
+
+        if method == "OPTIONS":
+            return context.res.text("", 204, CORS_HEADERS)
 
         endpoint = _get_env("APPWRITE_ENDPOINT", "APPWRITE_FUNCTION_API_ENDPOINT").rstrip("/")
         project_id = _get_env("APPWRITE_PROJECT_ID", "APPWRITE_FUNCTION_PROJECT_ID")
@@ -437,25 +486,39 @@ def main(context):
         table_id = _get_env("APPWRITE_TABLE_ID", "APPWRITE_COLLECTION_ID")
         api_key = os.environ.get("APPWRITE_API_KEY") or req_headers.get("x-appwrite-key")
         if not api_key:
-            return context.res.json(
+            return _json_res(
+                context,
                 {"error": "Missing Appwrite API key: enable scopes or set APPWRITE_API_KEY"},
                 500,
             )
+
+        if method == "GET":
+            if path in {"/rows", "/telemetry", "/"}:
+                return _handle_list_rows(context, req_headers, endpoint, project_id, database_id, table_id, api_key)
+            return _json_res(context, {"error": f"Not found: {path}"}, 404)
+
+        device_secret = _get_env("DEVICE_SECRET")
+        provided_secret = req_headers.get("x-device-secret", "")
+        if not hmac.compare_digest(provided_secret, device_secret):
+            return _json_res(context, {"error": "Unauthorized"}, 401)
+
+        if method != "POST":
+            return _json_res(context, {"error": "Method not allowed"}, 405)
 
         if path in {"/columns/from-json", "/schema/from-json"}:
             return _handle_columns_from_json(context, req_headers, endpoint, project_id, database_id, table_id, api_key)
 
         is_schema_sync = path in {"/schema/sync", "/columns/sync"}
         if not is_schema_sync and path not in {"/", "/ingest", "/rows"}:
-            return context.res.json({"error": f"Not found: {path}"}, 404)
+            return _json_res(context, {"error": f"Not found: {path}"}, 404)
 
         try:
             body = _parse_json_body(context.req, allow_empty=is_schema_sync)
         except (ValueError, TypeError, json.JSONDecodeError):
-            return context.res.json({"error": "Invalid JSON"}, 400)
+            return _json_res(context, {"error": "Invalid JSON"}, 400)
 
         if not isinstance(body, dict):
-            return context.res.json({"error": "JSON body must be an object"}, 400)
+            return _json_res(context, {"error": "JSON body must be an object"}, 400)
 
         if is_schema_sync:
             return _handle_schema_sync(context, body, endpoint, project_id, database_id, table_id, api_key)
@@ -465,8 +528,8 @@ def main(context):
     except RuntimeError as exc:
         if hasattr(context, "error"):
             context.error(str(exc))
-        return context.res.json({"error": str(exc)}, 500)
+        return _json_res(context, {"error": str(exc)}, 500)
     except Exception as exc:
         if hasattr(context, "error"):
             context.error(traceback.format_exc())
-        return context.res.json({"error": f"Unhandled error: {exc}"}, 500)
+        return _json_res(context, {"error": f"Unhandled error: {exc}"}, 500)
