@@ -201,7 +201,6 @@ export default function App({ needRefresh, onUpdateSW }) {
             <RadarCanvas
               activeTargets={activeTargets}
               trailPoints={trailPoints}
-              servoAngle={latest ? latest.servoAngle : 90}
               maxRangeMm={maxRangeMm}
             />
             {lastError && <div className="radar-overlay">Connection issue: {lastError}</div>}
@@ -213,9 +212,6 @@ export default function App({ needRefresh, onUpdateSW }) {
             </span>
             <span>
               <i className="dot dot-trail" /> Recent path trail
-            </span>
-            <span>
-              <i className="dot dot-servo" /> Servo aim cone
             </span>
           </div>
         </section>
@@ -252,12 +248,6 @@ export default function App({ needRefresh, onUpdateSW }) {
                 <span className="stat-label">Speed</span>
                 <strong className="stat-value">
                   {latest?.valid ? `${latest.speed} cm/s` : "—"}
-                </strong>
-              </div>
-              <div className="stat">
-                <span className="stat-label">Servo Angle</span>
-                <strong className="stat-value">
-                  {latest ? `${latest.servoAngle}°` : "—"}
                 </strong>
               </div>
               <div className="stat">
@@ -303,7 +293,7 @@ export default function App({ needRefresh, onUpdateSW }) {
                             : "No target in range"}
                         </span>
                         <span className="event-sub">
-                          {t.deviceId} · Servo {t.servoAngle}°
+                          {t.deviceId}
                           {t.frames.length ? ` · ${t.frames.length} frames` : ""}
                         </span>
                       </div>

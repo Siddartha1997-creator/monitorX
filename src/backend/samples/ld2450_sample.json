@@ -7,8 +7,6 @@
   "speed_cms": -24,
   "distance_mm": 1454.96,
   "resolution_mm": 750,
-  "stable_x_mm": 120,
-  "servo_angle": 86,
   "target_count": 1,
   "uptime_ms": 48210,
   "wifi_rssi": -58,

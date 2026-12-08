@@ -9,7 +9,6 @@
   --accent-dim: rgba(24, 224, 141, 0.16);
   --warn: #f59e0b;
   --danger: #fb7185;
-  --servo: #38bdf8;
   --radius: 16px;
 }
 
@@ -294,10 +293,6 @@ body {
 
 .dot-trail {
   background: rgba(24, 224, 141, 0.45);
-}
-
-.dot-servo {
-  background: var(--servo);
 }
 
 .telemetry-col {

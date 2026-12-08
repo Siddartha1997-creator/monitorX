@@ -8,12 +8,12 @@ function radarToCanvas(xMm, yMm, originX, originY, radius, maxRangeMm) {
   };
 }
 
-export default function RadarCanvas({ activeTargets, trailPoints, servoAngle, maxRangeMm }) {
+export default function RadarCanvas({ activeTargets, trailPoints, maxRangeMm }) {
   const canvasRef = useRef(null);
-  const dataRef = useRef({ activeTargets, trailPoints, servoAngle, maxRangeMm });
+  const dataRef = useRef({ activeTargets, trailPoints, maxRangeMm });
   const sweepRef = useRef({ deg: -60, dir: 1 });
 
-  dataRef.current = { activeTargets, trailPoints, servoAngle, maxRangeMm };
+  dataRef.current = { activeTargets, trailPoints, maxRangeMm };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -31,8 +31,7 @@ export default function RadarCanvas({ activeTargets, trailPoints, servoAngle, ma
 
     let rafId = 0;
     const render = (nowMs) => {
-      const { activeTargets: targets, trailPoints: trail, servoAngle: servo, maxRangeMm: rangeMm } =
-        dataRef.current;
+      const { activeTargets: targets, trailPoints: trail, maxRangeMm: rangeMm } = dataRef.current;
 
       const ctx = canvas.getContext("2d");
       const w = canvas.width;
@@ -92,24 +91,6 @@ export default function RadarCanvas({ activeTargets, trailPoints, servoAngle, ma
       ctx.lineWidth = 2 * dpr;
       ctx.stroke();
 
-      // Servo aim indicator (180=left, 90=up, 0=right)
-      const servoOffsetDeg = Math.max(-60, Math.min(60, 90 - servo));
-      const servoRad = -Math.PI / 2 + (servoOffsetDeg * Math.PI) / 180;
-      ctx.beginPath();
-      ctx.moveTo(originX, originY);
-      ctx.arc(originX, originY, radius * 0.94, servoRad - 0.06, servoRad + 0.06);
-      ctx.closePath();
-      ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.setLineDash([5 * dpr, 5 * dpr]);
-      ctx.moveTo(originX, originY);
-      ctx.lineTo(originX + Math.cos(servoRad) * radius, originY + Math.sin(servoRad) * radius);
-      ctx.strokeStyle = "rgba(56, 189, 248, 0.7)";
-      ctx.lineWidth = 1.5 * dpr;
-      ctx.stroke();
-      ctx.setLineDash([]);
       ctx.restore();
 
       // Range rings and azimuth lines

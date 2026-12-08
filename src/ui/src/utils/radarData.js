@@ -85,10 +85,6 @@ export function extractTargetFromRow(row) {
         ? Number(row.speed_cms)
         : lastValidFrame?.s ?? 0,
     distanceMm: distMm,
-    servoAngle:
-      row.servo_angle !== null && row.servo_angle !== undefined
-        ? Number(row.servo_angle)
-        : lastValidFrame?.a ?? 90,
     targetCount:
       row.target_count !== null && row.target_count !== undefined
         ? Number(row.target_count)
@@ -125,7 +121,6 @@ export function generateDemoRow() {
   const x = Math.round(Math.sin(t * 0.7) * 1650);
   const y = Math.round(2300 + Math.cos(t * 0.45) * 1100);
   const dist = Math.hypot(x, y);
-  const angle = Math.round(180 - ((x + 3000) / 6000) * 180);
 
   const demoFrames = [];
   for (let i = 10; i >= 0; i--) {
@@ -135,8 +130,7 @@ export function generateDemoRow() {
       v: true,
       x: Math.round(Math.sin(dt * 0.7) * 1650),
       y: Math.round(2300 + Math.cos(dt * 0.45) * 1100),
-      s: Math.round(Math.cos(dt * 0.7) * 65),
-      a: angle
+      s: Math.round(Math.cos(dt * 0.7) * 65)
     });
   }
 
@@ -150,7 +144,6 @@ export function generateDemoRow() {
     y_mm: y,
     speed_cms: demoFrames[demoFrames.length - 1].s,
     distance_mm: dist,
-    servo_angle: angle,
     wifi_rssi: -49,
     frames: JSON.stringify(demoFrames)
   };
