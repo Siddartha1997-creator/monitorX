@@ -78,6 +78,7 @@ export function extractTargetFromRow(row) {
     createdAt: row.$createdAt || row.recorded_at || new Date().toISOString(),
     deviceId: row.device_id || "radar_1",
     valid,
+    targetIndex: row.target_index ?? 0,
     x: x ?? 0,
     y: y ?? 0,
     speed:
@@ -94,6 +95,37 @@ export function extractTargetFromRow(row) {
     rssi: row.wifi_rssi !== null && row.wifi_rssi !== undefined ? Number(row.wifi_rssi) : null,
     frames
   };
+}
+
+export function extractTargetsFromRow(row, isFresh) {
+  const base = extractTargetFromRow(row);
+  if (!base.valid) return [];
+
+  const validFrames = base.frames.filter(
+    (f) => f && f.v !== false && typeof f.x === "number" && typeof f.y === "number" && f.y > 0
+  );
+  if (!validFrames.length) {
+    return [{ ...base, fresh: isFresh }];
+  }
+
+  const maxT = Math.max(...validFrames.map((f) => Number(f.t ?? 0)));
+  const byIndex = new Map();
+  for (const f of validFrames) {
+    if (Math.abs(Number(f.t ?? 0) - maxT) <= 50) {
+      const idx = Number(f.i ?? 0);
+      byIndex.set(idx, {
+        ...base,
+        targetIndex: idx,
+        x: Number(f.x),
+        y: Number(f.y),
+        speed: Number(f.s ?? base.speed),
+        distanceMm: Number(f.d ?? Math.hypot(f.x, f.y)),
+        fresh: isFresh
+      });
+    }
+  }
+
+  return byIndex.size ? Array.from(byIndex.values()) : [{ ...base, fresh: isFresh }];
 }
 
 export function buildTrailFromRows(rows) {
@@ -122,27 +154,39 @@ export function generateDemoRow() {
   const y = Math.round(2300 + Math.cos(t * 0.45) * 1100);
   const dist = Math.hypot(x, y);
 
+  const nowMs = Math.round(t * 1000);
   const demoFrames = [];
-  for (let i = 10; i >= 0; i--) {
+  for (let i = 10; i >= 1; i--) {
     const dt = t - i * 0.25;
     demoFrames.push({
       t: Math.round(dt * 1000),
+      i: 0,
       v: true,
       x: Math.round(Math.sin(dt * 0.7) * 1650),
       y: Math.round(2300 + Math.cos(dt * 0.45) * 1100),
       s: Math.round(Math.cos(dt * 0.7) * 65)
     });
   }
+  demoFrames.push({ t: nowMs, i: 0, v: true, x, y, s: Math.round(Math.cos(t * 0.7) * 65), d: Math.round(dist) });
+  demoFrames.push({
+    t: nowMs,
+    i: 1,
+    v: true,
+    x: Math.round(-Math.cos(t * 0.5) * 1200),
+    y: Math.round(3100 + Math.sin(t * 0.4) * 700),
+    s: -20,
+    d: 3200
+  });
 
   return {
     $id: `demo-${Date.now()}`,
     $createdAt: new Date().toISOString(),
     device_id: "radar_demo",
     target_valid: true,
-    target_count: 1,
+    target_count: 2,
     x_mm: x,
     y_mm: y,
-    speed_cms: demoFrames[demoFrames.length - 1].s,
+    speed_cms: demoFrames[demoFrames.length - 2].s,
     distance_mm: dist,
     wifi_rssi: -49,
     frames: JSON.stringify(demoFrames)

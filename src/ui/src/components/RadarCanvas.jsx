@@ -158,7 +158,7 @@ export default function RadarCanvas({ activeTargets, trailPoints, maxRangeMm }) 
         ctx.fillStyle = target.fresh ? "#b8ffe0" : "#fde68a";
         ctx.fill();
 
-        const label = `${(target.distanceMm / 1000).toFixed(2)}m (${target.x}, ${target.y})`;
+        const label = `P${(target.targetIndex ?? 0) + 1} ${(target.distanceMm / 1000).toFixed(2)}m (${target.x}, ${target.y})`;
         ctx.font = `bold ${11 * dpr}px ui-monospace, SFMono-Regular, monospace`;
         ctx.fillStyle = target.fresh ? "#c7ffe8" : "#fde68a";
         ctx.fillText(label, px + 10 * dpr, py - 8 * dpr);

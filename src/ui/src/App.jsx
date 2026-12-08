@@ -4,6 +4,7 @@ import SettingsModal from "./components/SettingsModal";
 import {
   buildTrailFromRows,
   extractTargetFromRow,
+  extractTargetsFromRow,
   fetchRadarRows,
   formatAge,
   generateDemoRow,
@@ -70,9 +71,9 @@ export default function App({ needRefresh, onUpdateSW }) {
 
   const isFresh = lastRowTimeMs ? (Date.now() - lastRowTimeMs) / 1000 <= config.staleSec : false;
   const activeTargets = useMemo(() => {
-    if (!latest || !latest.valid) return [];
-    return [{ ...latest, fresh: isFresh }];
-  }, [latest, isFresh]);
+    if (!rows.length) return [];
+    return extractTargetsFromRow(rows[0], isFresh);
+  }, [rows, isFresh]);
   const trailPoints = useMemo(() => buildTrailFromRows(rows), [rows]);
 
   useEffect(() => {
@@ -106,10 +107,11 @@ export default function App({ needRefresh, onUpdateSW }) {
   let presenceLabel = "CLEAR";
   let presenceClass = "pill pill-clear";
   let presenceStat = latest ? "Clear" : "—";
+  const detectedCount = Math.max(activeTargets.length, latest?.targetCount || 0);
   if (activeTargets.length && isFresh) {
-    presenceLabel = `PERSON DETECTED (${activeTargets[0].targetCount || 1})`;
+    presenceLabel = `PERSON DETECTED (${detectedCount})`;
     presenceClass = "pill pill-detected";
-    presenceStat = "Detected";
+    presenceStat = `${detectedCount} detected`;
   } else if (activeTargets.length) {
     presenceLabel = "LAST SEEN (STALE)";
     presenceClass = "pill pill-stale";
@@ -293,7 +295,7 @@ export default function App({ needRefresh, onUpdateSW }) {
                             : "No target in range"}
                         </span>
                         <span className="event-sub">
-                          {t.deviceId}
+                          {t.deviceId} · {t.targetCount} target{t.targetCount === 1 ? "" : "s"}
                           {t.frames.length ? ` · ${t.frames.length} frames` : ""}
                         </span>
                       </div>
