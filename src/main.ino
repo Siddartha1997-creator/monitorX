@@ -154,6 +154,12 @@ void setup() {
     Serial.println("System Initialized: ESP32 LD2450 Tracking Mode Active");
 }
 
+static int16_t decodeLD2450Signed(int16_t raw) {
+    uint16_t bits = static_cast<uint16_t>(raw);
+    int16_t mag = static_cast<int16_t>(bits & 0x7FFF);
+    return (bits & 0x8000) ? mag : static_cast<int16_t>(-mag);
+}
+
 void loop() {
     int foundTargets = ld2450.read();
     bool trackedValidTarget = false;
@@ -167,6 +173,13 @@ void loop() {
             LD2450::RadarTarget target = ld2450.getTarget(i);
 
             if (target.valid) {
+                // HLK-LD2450 encodes X, Y, and speed as sign-magnitude (bit 15 = 1 positive, 0 negative),
+                // whereas HLK-LD2450@1.1.0 casts raw bytes as two's complement.
+                target.x = decodeLD2450Signed(target.x);
+                target.y = decodeLD2450Signed(target.y);
+                target.speed = decodeLD2450Signed(target.speed);
+                target.distance = static_cast<uint16_t>(lroundf(hypotf(target.x, target.y)));
+
                 validCount++;
                 if (!trackedValidTarget) {
                     trackedValidTarget = true;
@@ -203,7 +216,7 @@ void loop() {
                 primaryIndex,
                 validCount,
                 primaryTarget.x,
-                primaryTarget.y,
+                0,
                 primaryTarget.speed,
                 primaryTarget.distance,
                 primaryTarget.resolution,
