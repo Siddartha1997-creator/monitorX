@@ -97,15 +97,28 @@ export function extractTargetFromRow(row) {
   };
 }
 
+function resolveDisplayY(x, y, distMm, angleDeg) {
+  if (y > 0) return y;
+  if (typeof angleDeg === "number" && Math.abs(angleDeg) > 0.5 && Math.abs(x) > 0) {
+    const rad = (Math.abs(angleDeg) * Math.PI) / 180;
+    const est = Math.round(Math.abs(x) / Math.tan(rad));
+    if (est > 0 && est <= 6000) return est;
+  }
+  if (distMm > Math.abs(x) && distMm <= 8500) {
+    return Math.round(Math.sqrt(distMm * distMm - x * x));
+  }
+  return 1500;
+}
+
 export function extractTargetsFromRow(row, isFresh) {
   const base = extractTargetFromRow(row);
   if (!base.valid) return [];
 
   const validFrames = base.frames.filter(
-    (f) => f && f.v !== false && typeof f.x === "number" && typeof f.y === "number" && f.y > 0
+    (f) => f && f.v !== false && typeof f.x === "number" && typeof f.y === "number" && f.y >= 0
   );
   if (!validFrames.length) {
-    return [{ ...base, fresh: isFresh }];
+    return [{ ...base, y: resolveDisplayY(base.x, base.y, base.distanceMm), fresh: isFresh }];
   }
 
   const maxT = Math.max(...validFrames.map((f) => Number(f.t ?? 0)));
@@ -113,19 +126,24 @@ export function extractTargetsFromRow(row, isFresh) {
   for (const f of validFrames) {
     if (Math.abs(Number(f.t ?? 0) - maxT) <= 50) {
       const idx = Number(f.i ?? 0);
+      const fx = Number(f.x);
+      const fd = Number(f.d ?? Math.hypot(fx, Number(f.y)));
+      const fy = resolveDisplayY(fx, Number(f.y), fd, typeof f.a === "number" ? f.a : undefined);
       byIndex.set(idx, {
         ...base,
         targetIndex: idx,
-        x: Number(f.x),
-        y: Number(f.y),
+        x: fx,
+        y: fy,
         speed: Number(f.s ?? base.speed),
-        distanceMm: Number(f.d ?? Math.hypot(f.x, f.y)),
+        distanceMm: fd,
         fresh: isFresh
       });
     }
   }
 
-  return byIndex.size ? Array.from(byIndex.values()) : [{ ...base, fresh: isFresh }];
+  return byIndex.size
+    ? Array.from(byIndex.values())
+    : [{ ...base, y: resolveDisplayY(base.x, base.y, base.distanceMm), fresh: isFresh }];
 }
 
 export function buildTrailFromRows(rows) {
@@ -134,14 +152,17 @@ export function buildTrailFromRows(rows) {
     const frames = parseFrames(row.frames);
     if (frames.length) {
       for (const f of frames) {
-        if (f && f.v !== false && typeof f.x === "number" && typeof f.y === "number" && f.y > 0) {
-          points.push({ x: f.x, y: f.y });
+        if (f && f.v !== false && typeof f.x === "number" && typeof f.y === "number" && f.y >= 0) {
+          points.push({
+            x: f.x,
+            y: resolveDisplayY(f.x, f.y, Number(f.d ?? 0), typeof f.a === "number" ? f.a : undefined)
+          });
         }
       }
     } else {
       const target = extractTargetFromRow(row);
-      if (target.valid && target.y > 0) {
-        points.push({ x: target.x, y: target.y });
+      if (target.valid) {
+        points.push({ x: target.x, y: resolveDisplayY(target.x, target.y, target.distanceMm) });
       }
     }
   }
