@@ -21,13 +21,17 @@ export default function RadarCanvas({ activeTargets, trailPoints, maxRangeMm }) 
 
     const resize = () => {
       const rect = canvas.parentElement.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.max(300, Math.floor(rect.width * dpr));
-      canvas.height = Math.max(240, Math.floor(rect.height * dpr));
+      canvas.width = Math.max(240, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(180, Math.floor(rect.height * dpr));
     };
 
     resize();
     window.addEventListener("resize", resize);
+    const observer =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(resize) : null;
+    observer?.observe(canvas.parentElement);
 
     let rafId = 0;
     const render = (nowMs) => {
@@ -177,6 +181,7 @@ export default function RadarCanvas({ activeTargets, trailPoints, maxRangeMm }) 
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener("resize", resize);
+      observer?.disconnect();
     };
   }, []);
 

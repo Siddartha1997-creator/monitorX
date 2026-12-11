@@ -20,13 +20,19 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background: radial-gradient(circle at 25% 15%, #0c2328 0%, var(--bg) 55%);
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
+  background-color: var(--bg);
+  background-image: radial-gradient(circle at 50% 60%, #091d21 0%, var(--bg) 68%);
+  background-repeat: no-repeat;
   color: var(--text);
   font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  min-height: 100vh;
+  min-height: 100dvh;
 }
 
 .app-shell {
+  width: 100%;
   max-width: 1280px;
   margin: 0 auto;
   padding: max(14px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
@@ -179,9 +185,16 @@ body {
   align-items: stretch;
 }
 
+.workspace > *,
+.card,
+.telemetry-col,
+.stat {
+  min-width: 0;
+}
+
 @media (max-width: 920px) {
   .workspace {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -199,6 +212,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -239,8 +253,9 @@ body {
 .radar-stage {
   position: relative;
   width: 100%;
+  min-width: 0;
   aspect-ratio: 4 / 3;
-  min-height: 320px;
+  min-height: 220px;
   border-radius: 14px;
   background: radial-gradient(circle at 50% 92%, #0c2c24 0%, #050d10 72%);
   border: 1px solid rgba(24, 224, 141, 0.14);
@@ -556,7 +571,8 @@ body {
 
 @media (max-width: 600px) {
   .app-shell {
-    padding: max(10px, env(safe-area-inset-top)) 10px max(14px, env(safe-area-inset-bottom));
+    padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+      max(14px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
     gap: 12px;
   }
 
@@ -564,9 +580,24 @@ body {
     padding: 12px;
   }
 
+  .card {
+    padding: 12px;
+  }
+
+  .radar-stage {
+    min-height: 0;
+  }
+
   .actions {
     width: 100%;
     justify-content: space-between;
+  }
+
+  .actions .btn {
+    flex: 1 1 auto;
+    text-align: center;
+    font-size: 0.85rem;
+    padding: 8px 10px;
   }
 
   .modal-backdrop {
@@ -582,11 +613,14 @@ body {
   }
 
   .field input,
-  .field select,
-  .btn,
-  .advanced-toggle {
+  .field select {
     min-height: 44px;
     font-size: 16px;
+  }
+
+  .btn,
+  .advanced-toggle {
+    min-height: 42px;
   }
 
   .btn-sm {
