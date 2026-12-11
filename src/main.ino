@@ -1,5 +1,4 @@
 #include <Arduino.h>
-#include <LD2450.h>
 #include <LittleFS.h>
 #include <PubSubClient.h>
 #include <WiFi.h>
@@ -9,10 +8,21 @@
 #include "secrets.h"
 
 #define DEVICE_ID "radar_1"
+constexpr int MAX_RADAR_TARGETS = 3;
 
-LD2450 ld2450;
 WiFiClientSecure tlsClient;
 PubSubClient mqttClient(tlsClient);
+
+struct RawRadarTarget {
+    bool ok;
+    int x;
+    int y;
+    int speed;
+    uint16_t resolution;
+};
+
+RawRadarTarget radarSlots[MAX_RADAR_TARGETS]{};
+uint8_t radarBuf[30];
 
 // MQTT topics
 constexpr char TOPIC_CMD[] = "monitorx/" DEVICE_ID "/cmd";
@@ -68,7 +78,7 @@ struct HistoryEntry {
     float angleDeg;
 };
 
-TargetSample validTargets[LD2450_MAX_SENSOR_TARGETS]{};
+TargetSample validTargets[MAX_RADAR_TARGETS]{};
 HistoryEntry ramLogBuffer[RAM_LOG_CAP]{};
 size_t ramLogCount = 0;
 
@@ -81,7 +91,7 @@ bool lastLoggedValid = false;
 int lastLoggedCount = -1;
 int pendingCount = -1;
 int pendingCountStreak = 0;
-float lastLoggedAngles[LD2450_MAX_SENSOR_TARGETS] = {0.0f, 0.0f, 0.0f};
+float lastLoggedAngles[MAX_RADAR_TARGETS] = {0.0f, 0.0f, 0.0f};
 unsigned long noTargetSinceMs = 0;
 
 unsigned long streamActiveUntilMs = 0;
@@ -94,10 +104,34 @@ unsigned long lastFlashFlush = 0;
 unsigned long lastSummaryLog = 0;
 unsigned long lastNoTargetPrint = 0;
 
-static int16_t decodeLD2450Signed(int16_t raw) {
-    uint16_t bits = static_cast<uint16_t>(raw);
-    int16_t mag = static_cast<int16_t>(bits & 0x7FFF);
-    return (bits & 0x8000) ? mag : static_cast<int16_t>(-mag);
+// LD2450 sign-magnitude 16-bit value: top bit set = positive, cleared = negative
+static int16_t sval(uint8_t lo, uint8_t hi) {
+    int16_t v = static_cast<int16_t>(((hi & 0x7F) << 8) | lo);
+    return (hi & 0x80) ? v : static_cast<int16_t>(-v);
+}
+
+void readRadar() {
+    while (Serial2.available() >= 30) {
+        if (Serial2.read() != 0xAA) {
+            continue;
+        }
+        if (Serial2.peek() != 0xFF) {
+            continue;
+        }
+        radarBuf[0] = 0xAA;
+        Serial2.readBytes(radarBuf + 1, 29);
+        if (radarBuf[1] != 0xFF || radarBuf[2] != 0x03 || radarBuf[3] != 0x00 || radarBuf[28] != 0x55 || radarBuf[29] != 0xCC) {
+            continue;
+        }
+        for (int i = 0; i < MAX_RADAR_TARGETS; i++) {
+            uint8_t *p = radarBuf + 4 + i * 8;
+            radarSlots[i].x = sval(p[0], p[1]);
+            radarSlots[i].y = sval(p[2], p[3]);
+            radarSlots[i].speed = sval(p[4], p[5]);
+            radarSlots[i].resolution = static_cast<uint16_t>(p[6] | (p[7] << 8));
+            radarSlots[i].ok = !(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0 && p[6] == 0 && p[7] == 0);
+        }
+    }
 }
 
 unsigned long currentEpochSec() {
@@ -438,9 +472,8 @@ void setup() {
     mqttClient.setBufferSize(2048);
     mqttClient.setCallback(onMqttMessage);
 
+    Serial2.setRxBufferSize(1024);
     Serial2.begin(256000, SERIAL_8N1, RADAR_RX_PIN, RADAR_TX_PIN);
-    ld2450.begin(Serial2);
-    ld2450.setNumberOfTargets(LD2450_MAX_SENSOR_TARGETS);
     enableLD2450MultiTarget();
 
     Serial.println("System Initialized: HiveMQ On-Demand + 24h Local Log Active");
@@ -450,39 +483,33 @@ void loop() {
     unsigned long now = millis();
     ensureWifiAndMqtt(now);
 
-    int foundTargets = ld2450.read();
+    readRadar();
     int validCount = 0;
 
-    if (foundTargets > 0) {
-        for (int i = 0; i < LD2450_MAX_SENSOR_TARGETS; i++) {
-            LD2450::RadarTarget target = ld2450.getTarget(i);
-            if (!target.valid) {
-                continue;
-            }
-
-            int16_t xMm = decodeLD2450Signed(target.x);
-            if (INVERT_X_AXIS) {
-                xMm = static_cast<int16_t>(-xMm);
-            }
-            int16_t yMm = decodeLD2450Signed(target.y);
-            int16_t speedCms = decodeLD2450Signed(target.speed);
-            if (yMm <= 0 || yMm > 6000 || abs(xMm) > 6000) {
-                continue;
-            }
-
-            uint16_t distMm = static_cast<uint16_t>(lroundf(hypotf(xMm, yMm)));
-            float angleDeg = atan2f(static_cast<float>(xMm), static_cast<float>(yMm)) * (180.0f / PI);
-
-            validTargets[validCount++] = TargetSample{
-                i,
-                xMm,
-                yMm,
-                speedCms,
-                distMm,
-                target.resolution,
-                angleDeg
-            };
+    for (int i = 0; i < MAX_RADAR_TARGETS; i++) {
+        if (!radarSlots[i].ok) {
+            continue;
         }
+
+        int xMm = INVERT_X_AXIS ? -radarSlots[i].x : radarSlots[i].x;
+        int yMm = radarSlots[i].y;
+        int speedCms = radarSlots[i].speed;
+        if (yMm <= 0 || yMm > 6000 || abs(xMm) > 6000) {
+            continue;
+        }
+
+        uint16_t distMm = static_cast<uint16_t>(lroundf(hypotf(static_cast<float>(xMm), static_cast<float>(yMm))));
+        float angleDeg = atan2f(static_cast<float>(xMm), static_cast<float>(yMm)) * (180.0f / PI);
+
+        validTargets[validCount++] = TargetSample{
+            i,
+            xMm,
+            yMm,
+            speedCms,
+            distMm,
+            radarSlots[i].resolution,
+            angleDeg
+        };
     }
 
     // Local 24h event + 1-min summary logging (always active even with no MQTT viewer)
@@ -559,5 +586,5 @@ void loop() {
         publishLiveTelemetry(validCount > 0, validCount);
     }
 
-    delay(100);
+    delay(20);
 }
