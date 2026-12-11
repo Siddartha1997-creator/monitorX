@@ -3,16 +3,16 @@ import mqtt from "mqtt";
 
 export const DEFAULTS = {
   mode: "mqtt",
-  mqttUrl: "wss://ed4fcc3b30ba434bbe2b0f5651a9641d.s1.eu.hivemq.cloud:8884/mqtt",
-  mqttUser: "sid97",
-  mqttPass: "$November@2025$",
+  mqttUrl: "",
+  mqttUser: "",
+  mqttPass: "",
   mqttDeviceId: "radar_1",
-  functionUrl: "https://monitorx.sgp.appwrite.run/rows",
+  functionUrl: "",
   readSecret: "",
-  appwriteEndpoint: "https://sgp.cloud.appwrite.io/v1",
-  projectId: "6b14ff3e0017609d4a02",
-  databaseId: "6b1501790037f8095c02",
-  tableId: "6b1501dd001a9ac98983",
+  appwriteEndpoint: "",
+  projectId: "",
+  databaseId: "",
+  tableId: "",
   deviceId: "",
   pollMs: 5000,
   staleSec: 75
@@ -227,13 +227,19 @@ export function generateDemoRow() {
 }
 
 function buildAppwriteClient(cfg) {
+  if (!cfg.appwriteEndpoint?.trim() || !cfg.projectId?.trim()) {
+    throw new Error("Configure Appwrite endpoint & project ID in Settings > Advanced");
+  }
   return new Client()
-    .setEndpoint(cfg.appwriteEndpoint.replace(/\/+$/, ""))
-    .setProject(cfg.projectId);
+    .setEndpoint(cfg.appwriteEndpoint.trim().replace(/\/+$/, ""))
+    .setProject(cfg.projectId.trim());
 }
 
 export async function fetchRadarRows(cfg) {
   if (cfg.mode === "appwrite") {
+    if (!cfg.databaseId?.trim() || !cfg.tableId?.trim()) {
+      throw new Error("Configure Appwrite database & table ID in Settings > Advanced");
+    }
     const client = buildAppwriteClient(cfg);
     const tablesDB = new TablesDB(client);
     const queries = [Query.orderDesc("$updatedAt"), Query.limit(20)];
@@ -241,14 +247,17 @@ export async function fetchRadarRows(cfg) {
       queries.push(Query.equal("device_id", cfg.deviceId.trim()));
     }
     const res = await tablesDB.listRows({
-      databaseId: cfg.databaseId,
-      tableId: cfg.tableId,
+      databaseId: cfg.databaseId.trim(),
+      tableId: cfg.tableId.trim(),
       queries
     });
     return Array.isArray(res.rows) ? res.rows : [];
   }
 
-  const parsed = new URL(cfg.functionUrl);
+  if (!cfg.functionUrl?.trim()) {
+    throw new Error("Configure Function URL in Settings > Advanced");
+  }
+  const parsed = new URL(cfg.functionUrl.trim());
   parsed.searchParams.set("limit", "20");
   if (cfg.deviceId.trim()) {
     parsed.searchParams.set("device_id", cfg.deviceId.trim());
@@ -267,9 +276,18 @@ export async function fetchRadarRows(cfg) {
 }
 
 export async function subscribeAppwriteRealtime(cfg, onRowEvent, onError) {
-  const client = buildAppwriteClient(cfg);
+  let client;
+  try {
+    if (!cfg.databaseId?.trim() || !cfg.tableId?.trim()) {
+      throw new Error("Configure Appwrite database & table ID in Settings > Advanced");
+    }
+    client = buildAppwriteClient(cfg);
+  } catch (err) {
+    onError?.(err);
+    return async () => {};
+  }
   const realtime = new Realtime(client);
-  const channel = Channel.tablesdb(cfg.databaseId).table(cfg.tableId).row();
+  const channel = Channel.tablesdb(cfg.databaseId.trim()).table(cfg.tableId.trim()).row();
 
   try {
     const subscription = await realtime.subscribe(channel, (event) => {
@@ -307,8 +325,10 @@ export function normalizeHistoryEntries(entries, deviceId) {
 }
 
 export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onStatus, onError }) {
-  if (!cfg.mqttUser.trim() || !cfg.mqttPass) {
-    onError?.(new Error("Enter your HiveMQ username & password in Settings"));
+  if (!cfg.mqttUrl?.trim() || !cfg.mqttUser?.trim() || !cfg.mqttPass) {
+    onError?.(
+      new Error("Enter MQTT username, password & broker URL in Settings")
+    );
     return { syncHistory: () => {}, disconnect: () => {} };
   }
 

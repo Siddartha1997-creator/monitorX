@@ -18,8 +18,21 @@ export default function SettingsModal({ open, config, onClose, onSave, onClear }
 
   const updateField = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
 
+  const needsAdvancedSetup =
+    (form.mode === "mqtt" && !form.mqttUrl.trim()) ||
+    (form.mode === "function" && !form.functionUrl.trim()) ||
+    (form.mode === "appwrite" &&
+      (!form.appwriteEndpoint.trim() ||
+        !form.projectId.trim() ||
+        !form.databaseId.trim() ||
+        !form.tableId.trim()));
+
   const handleSubmit = (e) => {
     e.preventDefault();
+    if (needsAdvancedSetup) {
+      setShowAdvanced(true);
+      return;
+    }
     onSave({
       ...form,
       mqttUrl: form.mqttUrl.trim() || DEFAULTS.mqttUrl,
@@ -128,7 +141,9 @@ export default function SettingsModal({ open, config, onClose, onSave, onClear }
           >
             <span>Advanced Settings</span>
             <span className="advanced-meta">
-              {form.mode.toUpperCase()} · {form.mqttDeviceId || DEFAULTS.mqttDeviceId}{" "}
+              {needsAdvancedSetup
+                ? "Endpoint setup required"
+                : `${form.mode.toUpperCase()} · ${form.mqttDeviceId || DEFAULTS.mqttDeviceId}`}{" "}
               {showAdvanced ? "▲" : "▼"}
             </span>
           </button>
@@ -184,7 +199,7 @@ export default function SettingsModal({ open, config, onClose, onSave, onClear }
                     autoCorrect="off"
                     value={form.functionUrl}
                     onChange={(e) => updateField("functionUrl", e.target.value)}
-                    placeholder="https://monitorx.sgp.appwrite.run/rows"
+                    placeholder="https://your-function.appwrite.run/rows"
                   />
                 </label>
               )}

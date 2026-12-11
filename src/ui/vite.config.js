@@ -46,11 +46,7 @@ export default defineConfig({
         globPatterns: ["**/*.{js,css,html,ico,png,svg,webmanifest}"],
         runtimeCaching: [
           {
-            urlPattern: /^https:\/\/monitorx\.sgp\.appwrite\.run\/.*/i,
-            handler: "NetworkOnly"
-          },
-          {
-            urlPattern: /^https:\/\/sgp\.cloud\.appwrite\.io\/.*/i,
+            urlPattern: /^https:\/\/.*\.appwrite\.(run|io)\/.*/i,
             handler: "NetworkOnly"
           }
         ]
