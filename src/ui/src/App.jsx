@@ -3,6 +3,7 @@ import RadarCanvas from "./components/RadarCanvas";
 import SettingsModal from "./components/SettingsModal";
 import {
   buildTrailFromRows,
+  connectHiveMqStream,
   extractTargetFromRow,
   extractTargetsFromRow,
   fetchRadarRows,
@@ -21,18 +22,23 @@ export default function App({ needRefresh, onUpdateSW }) {
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [rows, setRows] = useState([]);
   const [lastError, setLastError] = useState("");
-  const [realtimeReady, setRealtimeReady] = useState(false);
+  const [streamReady, setStreamReady] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [, setTick] = useState(0);
 
   const audioCtxRef = useRef(null);
   const wasDetectedRef = useRef(false);
+  const mqttCtrlRef = useRef(null);
 
   const refreshLive = useCallback(async () => {
     if (demoMode) {
       setLastError("");
       setRows((prev) => [generateDemoRow(), ...prev].slice(0, 12));
+      return;
+    }
+    if (config.mode === "mqtt") {
+      mqttCtrlRef.current?.syncHistory();
       return;
     }
     try {
@@ -45,9 +51,49 @@ export default function App({ needRefresh, onUpdateSW }) {
   }, [config, demoMode]);
 
   useEffect(() => {
+    if (demoMode) {
+      setStreamReady(false);
+      refreshLive();
+      const timer = setInterval(refreshLive, 300);
+      return () => clearInterval(timer);
+    }
+
+    if (config.mode === "mqtt") {
+      setLastError("");
+      setStreamReady(false);
+      const ctrl = connectHiveMqStream(config, {
+        onStatus: (connected) => {
+          setStreamReady(connected);
+          if (connected) setLastError("");
+        },
+        onTelemetry: (row) => {
+          setLastError("");
+          setRows((prev) => [row, ...prev].slice(0, 40));
+        },
+        onHistory: (historyRows) => {
+          if (historyRows.length) {
+            setRows((prev) => {
+              const seen = new Set(prev.map((r) => r.$id));
+              const merged = [...prev, ...historyRows.filter((h) => !seen.has(h.$id))];
+              return merged.slice(0, 60);
+            });
+          }
+        },
+        onError: (err) => {
+          setLastError(err?.message || "HiveMQ connection failed");
+        }
+      });
+      mqttCtrlRef.current = ctrl;
+      return () => {
+        ctrl.disconnect();
+        mqttCtrlRef.current = null;
+        setStreamReady(false);
+      };
+    }
+
     refreshLive();
 
-    if (!demoMode && config.mode === "appwrite") {
+    if (config.mode === "appwrite") {
       let unsubscribe = () => {};
       let cancelled = false;
 
@@ -56,7 +102,7 @@ export default function App({ needRefresh, onUpdateSW }) {
         (payload) => {
           if (cancelled) return;
           setLastError("");
-          setRealtimeReady(true);
+          setStreamReady(true);
           setRows((prev) => {
             const id = payload.$id;
             const filtered = id ? prev.filter((r) => r.$id !== id) : prev;
@@ -65,7 +111,7 @@ export default function App({ needRefresh, onUpdateSW }) {
         },
         (err) => {
           if (!cancelled) {
-            setRealtimeReady(false);
+            setStreamReady(false);
             setLastError(err?.message || "Realtime connection failed");
           }
         }
@@ -74,24 +120,23 @@ export default function App({ needRefresh, onUpdateSW }) {
           fn();
         } else {
           unsubscribe = fn;
-          setRealtimeReady(true);
+          setStreamReady(true);
         }
       });
 
       return () => {
         cancelled = true;
-        setRealtimeReady(false);
+        setStreamReady(false);
         unsubscribe();
       };
     }
 
-    setRealtimeReady(false);
-    const intervalMs = demoMode ? 300 : config.pollMs;
+    setStreamReady(false);
     const timer = setInterval(() => {
-      if (demoMode || document.visibilityState === "visible") {
+      if (document.visibilityState === "visible") {
         refreshLive();
       }
-    }, intervalMs);
+    }, config.pollMs);
 
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
@@ -157,7 +202,10 @@ export default function App({ needRefresh, onUpdateSW }) {
   } else if (lastError) {
     connLabel = "ERROR";
     connClass = "pill pill-error";
-  } else if (config.mode === "appwrite" && realtimeReady) {
+  } else if (config.mode === "mqtt") {
+    connLabel = streamReady ? (isFresh ? "MQTT LIVE" : "MQTT READY") : "MQTT CONNECTING";
+    connClass = streamReady ? (isFresh ? "pill pill-live" : "pill pill-stale") : "pill pill-muted";
+  } else if (config.mode === "appwrite" && streamReady) {
     connLabel = isFresh ? "REALTIME" : "REALTIME (IDLE)";
     connClass = isFresh ? "pill pill-live" : "pill pill-stale";
   } else if (latest) {
@@ -330,14 +378,14 @@ export default function App({ needRefresh, onUpdateSW }) {
             <div className="panel-header">
               <h2>Recent Detections</h2>
               <button type="button" className="btn btn-sm btn-ghost" onClick={refreshLive}>
-                Refresh
+                {config.mode === "mqtt" ? "Sync 24h" : "Refresh"}
               </button>
             </div>
             <ul className="event-list">
               {!rows.length ? (
                 <li className="event-empty">No telemetry rows loaded yet.</li>
               ) : (
-                rows.slice(0, 12).map((row) => {
+                rows.slice(0, 15).map((row) => {
                   const t = extractTargetFromRow(row);
                   const ts = new Date(t.createdAt).toLocaleTimeString([], {
                     hour: "2-digit",

@@ -1,7 +1,12 @@
 import { Channel, Client, Query, Realtime, TablesDB } from "appwrite";
+import mqtt from "mqtt";
 
 export const DEFAULTS = {
-  mode: "function",
+  mode: "mqtt",
+  mqttUrl: "wss://ed4fcc3b30ba434bbe2b0f5651a9641d.s1.eu.hivemq.cloud:8884/mqtt",
+  mqttUser: "",
+  mqttPass: "",
+  mqttDeviceId: "radar_1",
   functionUrl: "https://monitorx.sgp.appwrite.run/rows",
   readSecret: "",
   appwriteEndpoint: "https://sgp.cloud.appwrite.io/v1",
@@ -13,7 +18,7 @@ export const DEFAULTS = {
   staleSec: 75
 };
 
-const STORAGE_KEY = "monitorx_radar_cfg_v2";
+const STORAGE_KEY = "monitorx_radar_cfg_v3";
 
 export function loadConfig() {
   try {
@@ -275,6 +280,121 @@ export async function subscribeAppwriteRealtime(cfg, onRowEvent, onError) {
     onError?.(err);
     return async () => {};
   }
+}
+
+export function normalizeHistoryEntries(entries, deviceId) {
+  return [...entries].reverse().map((entry, idx) => {
+    const tsMs = entry.ts && entry.ts > 1700000000 ? entry.ts * 1000 : Date.now();
+    return {
+      $id: `hist-${entry.ts || 0}-${entry.u || idx}-${idx}`,
+      $createdAt: new Date(tsMs).toISOString(),
+      device_id: deviceId || "radar_1",
+      target_valid: Boolean(entry.v),
+      target_count: Number(entry.c ?? (entry.v ? 1 : 0)),
+      x_mm: Number(entry.x ?? 0),
+      y_mm: Number(entry.y ?? 0),
+      distance_mm: Number(entry.d ?? 0),
+      frames: entry.v
+        ? JSON.stringify([{ t: entry.u || 0, i: 0, v: true, x: entry.x ?? 0, y: entry.y ?? 0, d: entry.d ?? 0, a: entry.a ?? 0 }])
+        : "[]"
+    };
+  });
+}
+
+export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onStatus, onError }) {
+  if (!cfg.mqttUser.trim() || !cfg.mqttPass) {
+    onError?.(new Error("Enter your HiveMQ username & password in Settings"));
+    return { syncHistory: () => {}, disconnect: () => {} };
+  }
+
+  const deviceId = (cfg.mqttDeviceId || "radar_1").trim();
+  const topicCmd = `monitorx/${deviceId}/cmd`;
+  const topicTelemetry = `monitorx/${deviceId}/telemetry`;
+  const topicHistory = `monitorx/${deviceId}/history`;
+
+  let wsUrl = cfg.mqttUrl.trim();
+  if (!wsUrl.startsWith("wss://") && !wsUrl.startsWith("ws://")) {
+    wsUrl = `wss://${wsUrl}`;
+  }
+
+  const client = mqtt.connect(wsUrl, {
+    username: cfg.mqttUser.trim(),
+    password: cfg.mqttPass,
+    reconnectPeriod: 4000,
+    connectTimeout: 8000,
+    clean: true
+  });
+
+  const sendCmd = (payload) => {
+    if (client.connected) {
+      client.publish(topicCmd, JSON.stringify(payload));
+    }
+  };
+
+  client.on("connect", () => {
+    onStatus?.(true);
+    client.subscribe([topicTelemetry, topicHistory], (err) => {
+      if (err) {
+        onError?.(err);
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        sendCmd({ action: "ping", stream: true });
+      }
+    });
+  });
+
+  client.on("message", (topic, rawPayload) => {
+    try {
+      const parsed = JSON.parse(rawPayload.toString());
+      if (topic === topicTelemetry) {
+        const tsMs = parsed.ts && parsed.ts > 1700000000 ? parsed.ts * 1000 : Date.now();
+        onTelemetry?.({
+          ...parsed,
+          $id: `mqtt-${parsed.uptime_ms || Date.now()}`,
+          $createdAt: new Date(tsMs).toISOString()
+        });
+      } else if (topic === topicHistory && Array.isArray(parsed.entries)) {
+        onHistory?.(normalizeHistoryEntries(parsed.entries, parsed.device_id || deviceId));
+      }
+    } catch {
+      // Ignore malformed JSON frames
+    }
+  });
+
+  client.on("error", (err) => {
+    onStatus?.(false);
+    onError?.(err);
+  });
+
+  client.on("close", () => {
+    onStatus?.(false);
+  });
+
+  const leaseTimer = setInterval(() => {
+    if (document.visibilityState === "visible") {
+      sendCmd({ action: "ping", stream: true });
+    }
+  }, 15000);
+
+  const onVisibility = () => {
+    if (document.visibilityState === "visible") {
+      sendCmd({ action: "ping", stream: true });
+    } else {
+      sendCmd({ action: "stop", stream: false });
+    }
+  };
+  document.addEventListener("visibilitychange", onVisibility);
+
+  return {
+    syncHistory: () => sendCmd({ action: "sync_history" }),
+    disconnect: () => {
+      clearInterval(leaseTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      sendCmd({ action: "stop", stream: false });
+      client.end(true);
+    }
+  };
 }
 
 export function formatAge(ms) {

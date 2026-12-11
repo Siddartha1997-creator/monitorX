@@ -16,6 +16,10 @@ export default function SettingsModal({ open, config, onClose, onSave }) {
     e.preventDefault();
     onSave({
       ...form,
+      mqttUrl: form.mqttUrl.trim() || DEFAULTS.mqttUrl,
+      mqttUser: form.mqttUser.trim(),
+      mqttPass: form.mqttPass,
+      mqttDeviceId: form.mqttDeviceId.trim() || DEFAULTS.mqttDeviceId,
       functionUrl: form.functionUrl.trim() || DEFAULTS.functionUrl,
       readSecret: form.readSecret.trim(),
       appwriteEndpoint: form.appwriteEndpoint.trim() || DEFAULTS.appwriteEndpoint,
@@ -46,12 +50,59 @@ export default function SettingsModal({ open, config, onClose, onSave }) {
         <label className="field">
           <span>Data Source Mode</span>
           <select value={form.mode} onChange={(e) => updateField("mode", e.target.value)}>
-            <option value="function">Appwrite Function API (Smart Poll)</option>
+            <option value="mqtt">HiveMQ On-Demand MQTT (0 Appwrite Calls)</option>
             <option value="appwrite">Appwrite Realtime WebSocket (0 Function Calls)</option>
+            <option value="function">Appwrite Function API (Smart Poll)</option>
           </select>
         </label>
 
-        {form.mode === "function" ? (
+        {form.mode === "mqtt" && (
+          <>
+            <label className="field">
+              <span>HiveMQ TLS WebSocket URL</span>
+              <input
+                type="text"
+                required
+                value={form.mqttUrl}
+                onChange={(e) => updateField("mqttUrl", e.target.value)}
+                placeholder="wss://.../mqtt"
+              />
+            </label>
+            <div className="field-row">
+              <label className="field">
+                <span>MQTT Username</span>
+                <input
+                  type="text"
+                  required
+                  value={form.mqttUser}
+                  onChange={(e) => updateField("mqttUser", e.target.value)}
+                  placeholder="HiveMQ Access username"
+                />
+              </label>
+              <label className="field">
+                <span>MQTT Password</span>
+                <input
+                  type="password"
+                  required
+                  value={form.mqttPass}
+                  onChange={(e) => updateField("mqttPass", e.target.value)}
+                  placeholder="HiveMQ Access password"
+                />
+              </label>
+            </div>
+            <label className="field">
+              <span>Target Device ID</span>
+              <input
+                type="text"
+                value={form.mqttDeviceId}
+                onChange={(e) => updateField("mqttDeviceId", e.target.value)}
+                placeholder="radar_1"
+              />
+            </label>
+          </>
+        )}
+
+        {form.mode === "function" && (
           <>
             <label className="field">
               <span>Function Rows Endpoint</span>
@@ -73,7 +124,9 @@ export default function SettingsModal({ open, config, onClose, onSave }) {
               />
             </label>
           </>
-        ) : (
+        )}
+
+        {form.mode === "appwrite" && (
           <>
             <label className="field">
               <span>Appwrite Endpoint</span>
@@ -121,11 +174,11 @@ export default function SettingsModal({ open, config, onClose, onSave }) {
             />
           </label>
           <label className="field">
-            <span>{form.mode === "appwrite" ? "Fallback Refresh" : "Poll Interval"}</span>
+            <span>{form.mode === "function" ? "Poll Interval" : "Fallback Refresh"}</span>
             <select
               value={form.pollMs}
               onChange={(e) => updateField("pollMs", Number(e.target.value))}
-              disabled={form.mode === "appwrite"}
+              disabled={form.mode !== "function"}
             >
               <option value={2000}>2 seconds</option>
               <option value={5000}>5 seconds</option>

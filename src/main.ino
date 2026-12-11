@@ -1,158 +1,98 @@
+#include <Arduino.h>
 #include <LD2450.h>
-#include <math.h>
+#include <LittleFS.h>
+#include <PubSubClient.h>
 #include <WiFi.h>
-#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <math.h>
+#include <time.h>
+#include "secrets.h"
+
+#define DEVICE_ID "radar_1"
 
 LD2450 ld2450;
+WiFiClientSecure tlsClient;
+PubSubClient mqttClient(tlsClient);
 
-// Hardcoded credentials from secrets.h (do not commit/push to public repo)
-constexpr char WIFI_SSID[] = "SteeL_2G";
-constexpr char WIFI_PASS[] = "$$Dec@2024$$";
-constexpr char DEVICE_SECRET[] = "dd05ec13be6e9dd3b20e824130570df41817a9014c4eda208a0d4ece2d2e4838";
-constexpr char INGEST_URL[] = "https://monitorx.sgp.appwrite.run/";
-constexpr char DEVICE_ID[] = "radar_1";
+// MQTT topics
+constexpr char TOPIC_CMD[] = "monitorx/" DEVICE_ID "/cmd";
+constexpr char TOPIC_TELEMETRY[] = "monitorx/" DEVICE_ID "/telemetry";
+constexpr char TOPIC_HISTORY[] = "monitorx/" DEVICE_ID "/history";
 
 // Pin configuration (Classic ESP32: RX2 = GPIO 16, TX2 = GPIO 17)
 constexpr int RADAR_RX_PIN = 16;
 constexpr int RADAR_TX_PIN = 17;
 
-// Tracking & logging parameters
+// Radar tracking & axis settings
 constexpr int MIN_X_MM = -3000;
 constexpr int MAX_X_MM = 3000;
-constexpr int DEADBAND_MM = 40; // Ignore micro-fluctuations in X
-constexpr unsigned long UPDATE_INTERVAL_MS = 30;
-constexpr unsigned long NO_TARGET_LOG_MS = 1000;
-constexpr unsigned long API_POST_INTERVAL_MS = 5000;
-constexpr unsigned long WIFI_RETRY_MS = 15000;
+constexpr int DEADBAND_MM = 40;
+constexpr bool INVERT_X_AXIS = false; // Set true if module is upside down
 
+// Timing & lease intervals
+constexpr unsigned long WIFI_RETRY_MS = 15000;
+constexpr unsigned long MQTT_RETRY_MS = 5000;
+constexpr unsigned long STREAM_LEASE_MS = 45000;
+constexpr unsigned long LIVE_PUBLISH_MS = 600;
+constexpr unsigned long MISSING_CONFIRM_MS = 2500;
+constexpr unsigned long FLASH_FLUSH_MS = 60000;
+constexpr unsigned long SUMMARY_INTERVAL_MS = 60000;
+constexpr float ANGLE_CHANGE_THRESHOLD_DEG = 15.0f;
+constexpr int COUNT_DEBOUNCE_READS = 2;
+
+// 24h local log settings on LittleFS
+constexpr char LOG_FILE_PATH[] = "/radar_24h.jsonl";
+constexpr char LOG_TMP_PATH[] = "/radar_24h.tmp";
+constexpr size_t RAM_LOG_CAP = 16;
+constexpr size_t MAX_LOG_BYTES = 200 * 1024;
+constexpr unsigned long RETENTION_SEC = 86400;
+
+struct TargetSample {
+    int targetIndex;
+    int xMm;
+    int yMm;
+    int speedCms;
+    uint16_t distMm;
+    uint16_t resMm;
+    float angleDeg;
+};
+
+struct HistoryEntry {
+    unsigned long tsEpoch;
+    unsigned long uptimeMs;
+    bool valid;
+    int count;
+    int xMm;
+    int yMm;
+    uint16_t distMm;
+    float angleDeg;
+};
+
+TargetSample validTargets[LD2450_MAX_SENSOR_TARGETS]{};
+HistoryEntry ramLogBuffer[RAM_LOG_CAP]{};
+size_t ramLogCount = 0;
+
+bool fsReady = false;
 int lastStableX = 0;
 bool hasStableX = false;
 
-unsigned long lastTargetUpdate = 0;
-unsigned long lastNoTargetMsg = 0;
-unsigned long lastApiPost = 0;
+bool hasLoggedState = false;
+bool lastLoggedValid = false;
+int lastLoggedCount = -1;
+int pendingCount = -1;
+int pendingCountStreak = 0;
+float lastLoggedAngles[LD2450_MAX_SENSOR_TARGETS] = {0.0f, 0.0f, 0.0f};
+unsigned long noTargetSinceMs = 0;
+
+unsigned long streamActiveUntilMs = 0;
+bool pendingHistorySync = false;
+
 unsigned long lastWifiAttempt = 0;
-
-void connectWifi() {
-    if (WiFi.status() == WL_CONNECTED) {
-        return;
-    }
-    unsigned long now = millis();
-    if (lastWifiAttempt != 0 && (now - lastWifiAttempt < WIFI_RETRY_MS)) {
-        return;
-    }
-    lastWifiAttempt = now;
-    Serial.printf("Connecting to WiFi (%s)...\n", WIFI_SSID);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-}
-
-void sendToAppwrite(
-    bool valid,
-    int targetIndex,
-    int targetCount,
-    int xMm,
-    int yMm,
-    int speedCms,
-    uint16_t distMm,
-    uint16_t resMm,
-    int stableXMm,
-    float angleDeg
-) {
-    if (WiFi.status() != WL_CONNECTED) {
-        connectWifi();
-        return;
-    }
-
-    char framesJson[160];
-    if (valid) {
-        snprintf(
-            framesJson,
-            sizeof(framesJson),
-            "[{\\\"t\\\":%lu,\\\"x\\\":%d,\\\"y\\\":%d,\\\"d\\\":%u,\\\"a\\\":%.1f}]",
-            millis(),
-            xMm,
-            yMm,
-            distMm,
-            angleDeg
-        );
-    } else {
-        snprintf(framesJson, sizeof(framesJson), "[]");
-    }
-
-    char payload[512];
-    int len = snprintf(
-        payload,
-        sizeof(payload),
-        "{\"device_id\":\"%s\",\"uptime_ms\":%lu,\"wifi_rssi\":%d,"
-        "\"target_count\":%d,\"target_index\":%d,\"target_valid\":%s,"
-        "\"x_mm\":%d,\"y_mm\":%d,\"speed_cms\":%d,\"distance_mm\":%u,"
-        "\"resolution_mm\":%u,\"stable_x_mm\":%d,\"frames\":\"%s\"}",
-        DEVICE_ID,
-        millis(),
-        static_cast<int>(WiFi.RSSI()),
-        targetCount,
-        targetIndex,
-        valid ? "true" : "false",
-        xMm,
-        yMm,
-        speedCms,
-        distMm,
-        resMm,
-        stableXMm,
-        framesJson
-    );
-
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(payload)) {
-        return;
-    }
-
-    HTTPClient http;
-    http.setTimeout(5000);
-    if (!http.begin(INGEST_URL)) {
-        Serial.println("HTTPClient begin() failed");
-        return;
-    }
-
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("x-device-secret", DEVICE_SECRET);
-
-    int httpCode = http.POST(reinterpret_cast<uint8_t *>(payload), static_cast<size_t>(len));
-    if (httpCode > 0) {
-        Serial.printf("Appwrite API -> HTTP %d\n", httpCode);
-        if (httpCode >= 400) {
-            Serial.printf("API error: %s\n", http.getString().c_str());
-        }
-    } else {
-        Serial.printf("Appwrite API failed: %s\n", http.errorToString(httpCode).c_str());
-    }
-    http.end();
-}
-
-void setup() {
-    Serial.begin(115200);
-    delay(200);
-
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    Serial.printf("Connecting to WiFi (%s)", WIFI_SSID);
-    unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - start < 10000)) {
-        delay(250);
-        Serial.print(".");
-    }
-    Serial.println();
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.printf("WiFi connected! IP: %s\n", WiFi.localIP().toString().c_str());
-    } else {
-        Serial.println("WiFi still connecting in background...");
-    }
-
-    // Initialize UART2 for HLK-LD2450 (256000 baud, 8N1)
-    Serial2.begin(256000, SERIAL_8N1, RADAR_RX_PIN, RADAR_TX_PIN);
-    ld2450.begin(Serial2);
-
-    Serial.println("System Initialized: ESP32 LD2450 Tracking Mode Active");
-}
+unsigned long lastMqttAttempt = 0;
+unsigned long lastLivePublish = 0;
+unsigned long lastFlashFlush = 0;
+unsigned long lastSummaryLog = 0;
+unsigned long lastNoTargetPrint = 0;
 
 static int16_t decodeLD2450Signed(int16_t raw) {
     uint16_t bits = static_cast<uint16_t>(raw);
@@ -160,82 +100,464 @@ static int16_t decodeLD2450Signed(int16_t raw) {
     return (bits & 0x8000) ? mag : static_cast<int16_t>(-mag);
 }
 
-void loop() {
-    int foundTargets = ld2450.read();
-    bool trackedValidTarget = false;
-    int validCount = 0;
-    int primaryIndex = 0;
-    LD2450::RadarTarget primaryTarget{};
+unsigned long currentEpochSec() {
+    time_t nowSec = time(nullptr);
+    return (nowSec > 1700000000) ? static_cast<unsigned long>(nowSec) : 0UL;
+}
 
-    if (foundTargets > 0) {
-        int limit = min(foundTargets, 4);
-        for (int i = 0; i < limit; i++) {
-            LD2450::RadarTarget target = ld2450.getTarget(i);
+bool isStreamActive(unsigned long now) {
+    return streamActiveUntilMs != 0 && static_cast<long>(streamActiveUntilMs - now) > 0;
+}
 
-            if (target.valid) {
-                // HLK-LD2450 encodes X, Y, and speed as sign-magnitude (bit 15 = 1 positive, 0 negative),
-                // whereas HLK-LD2450@1.1.0 casts raw bytes as two's complement.
-                target.x = decodeLD2450Signed(target.x);
-                target.y = decodeLD2450Signed(target.y);
-                target.speed = decodeLD2450Signed(target.speed);
-                target.distance = static_cast<uint16_t>(lroundf(hypotf(target.x, target.y)));
+void queueLocalLog(const HistoryEntry &entry) {
+    if (ramLogCount < RAM_LOG_CAP) {
+        ramLogBuffer[ramLogCount++] = entry;
+        return;
+    }
+    for (size_t i = 1; i < RAM_LOG_CAP; i++) {
+        ramLogBuffer[i - 1] = ramLogBuffer[i];
+    }
+    ramLogBuffer[RAM_LOG_CAP - 1] = entry;
+}
 
-                validCount++;
-                if (!trackedValidTarget) {
-                    trackedValidTarget = true;
-                    primaryIndex = i;
-                    primaryTarget = target;
-                }
+void compactLogIfNeeded() {
+    if (!fsReady || !LittleFS.exists(LOG_FILE_PATH)) {
+        return;
+    }
+    File f = LittleFS.open(LOG_FILE_PATH, "r");
+    if (!f) {
+        return;
+    }
+    size_t fileSize = f.size();
+    if (fileSize <= MAX_LOG_BYTES) {
+        f.close();
+        return;
+    }
+
+    // Keep the newest half of the file to preserve recent 24h entries safely
+    f.seek(fileSize / 2);
+    f.readStringUntil('\n'); // Align to next full line
+
+    File tmp = LittleFS.open(LOG_TMP_PATH, "w");
+    if (tmp) {
+        while (f.available()) {
+            String line = f.readStringUntil('\n');
+            line.trim();
+            if (line.length() > 0) {
+                tmp.println(line);
             }
+        }
+        tmp.close();
+        f.close();
+        LittleFS.remove(LOG_FILE_PATH);
+        LittleFS.rename(LOG_TMP_PATH, LOG_FILE_PATH);
+    } else {
+        f.close();
+    }
+}
+
+void flushRamLogToFlash() {
+    if (!fsReady || ramLogCount == 0) {
+        return;
+    }
+    File f = LittleFS.open(LOG_FILE_PATH, "a");
+    if (!f) {
+        return;
+    }
+    char line[160];
+    for (size_t i = 0; i < ramLogCount; i++) {
+        const HistoryEntry &e = ramLogBuffer[i];
+        int n = snprintf(
+            line,
+            sizeof(line),
+            "{\"ts\":%lu,\"u\":%lu,\"v\":%s,\"c\":%d,\"x\":%d,\"y\":%d,\"d\":%u,\"a\":%.1f}",
+            e.tsEpoch,
+            e.uptimeMs,
+            e.valid ? "true" : "false",
+            e.count,
+            e.xMm,
+            e.yMm,
+            e.distMm,
+            e.angleDeg
+        );
+        if (n > 0 && static_cast<size_t>(n) < sizeof(line)) {
+            f.println(line);
+        }
+    }
+    f.close();
+    ramLogCount = 0;
+    compactLogIfNeeded();
+}
+
+void publishHistorySync() {
+    if (!mqttClient.connected()) {
+        return;
+    }
+    flushRamLogToFlash();
+
+    static char chunkBuf[1750];
+    size_t pos = 0;
+    auto startChunk = [&]() {
+        pos = static_cast<size_t>(snprintf(chunkBuf, sizeof(chunkBuf), "{\"device_id\":\"%s\",\"entries\":[", DEVICE_ID));
+    };
+
+    int entryCountInChunk = 0;
+    unsigned long nowEpoch = currentEpochSec();
+    startChunk();
+
+    auto appendLine = [&](const String &line) {
+        if (line.length() + 4 >= sizeof(chunkBuf)) {
+            return;
+        }
+        if (pos + line.length() + 16 >= sizeof(chunkBuf)) {
+            snprintf(chunkBuf + pos, sizeof(chunkBuf) - pos, "]}");
+            mqttClient.publish(TOPIC_HISTORY, chunkBuf);
+            startChunk();
+            entryCountInChunk = 0;
+        }
+        if (entryCountInChunk > 0) {
+            chunkBuf[pos++] = ',';
+        }
+        memcpy(chunkBuf + pos, line.c_str(), line.length());
+        pos += line.length();
+        chunkBuf[pos] = '\0';
+        entryCountInChunk++;
+    };
+
+    if (fsReady && LittleFS.exists(LOG_FILE_PATH)) {
+        File f = LittleFS.open(LOG_FILE_PATH, "r");
+        if (f) {
+            // Skip older portion if file is large so sync stays fast (< ~250 lines)
+            if (f.size() > 28000) {
+                f.seek(f.size() - 28000);
+                f.readStringUntil('\n');
+            }
+            while (f.available()) {
+                String line = f.readStringUntil('\n');
+                line.trim();
+                if (!line.startsWith("{")) {
+                    continue;
+                }
+                if (nowEpoch > RETENTION_SEC) {
+                    int tsIdx = line.indexOf("\"ts\":");
+                    if (tsIdx >= 0) {
+                        unsigned long lineTs = static_cast<unsigned long>(strtoul(line.c_str() + tsIdx + 5, nullptr, 10));
+                        if (lineTs > 1700000000 && (nowEpoch - lineTs > RETENTION_SEC)) {
+                            continue;
+                        }
+                    }
+                }
+                appendLine(line);
+            }
+            f.close();
         }
     }
 
+    if (entryCountInChunk > 0) {
+        snprintf(chunkBuf + pos, sizeof(chunkBuf) - pos, "]}");
+        mqttClient.publish(TOPIC_HISTORY, chunkBuf);
+    } else {
+        mqttClient.publish(TOPIC_HISTORY, "{\"device_id\":\"" DEVICE_ID "\",\"entries\":[]}");
+    }
+    Serial.println("[History] Synced 24h local log to MQTT");
+}
+
+void publishLiveTelemetry(bool valid, int targetCount) {
+    if (!mqttClient.connected()) {
+        return;
+    }
+
+    static char framesJson[768];
+    if (valid && targetCount > 0) {
+        size_t pos = 0;
+        framesJson[pos++] = '[';
+        unsigned long ts = millis();
+        for (int i = 0; i < targetCount; i++) {
+            int n = snprintf(
+                framesJson + pos,
+                sizeof(framesJson) - pos,
+                "%s{\\\"t\\\":%lu,\\\"i\\\":%d,\\\"v\\\":true,\\\"x\\\":%d,\\\"y\\\":%d,\\\"d\\\":%u,\\\"a\\\":%.1f}",
+                (i > 0) ? "," : "",
+                ts,
+                validTargets[i].targetIndex,
+                validTargets[i].xMm,
+                validTargets[i].yMm,
+                validTargets[i].distMm,
+                validTargets[i].angleDeg
+            );
+            if (n <= 0 || pos + static_cast<size_t>(n) >= sizeof(framesJson) - 2) {
+                break;
+            }
+            pos += static_cast<size_t>(n);
+        }
+        framesJson[pos++] = ']';
+        framesJson[pos] = '\0';
+    } else {
+        snprintf(framesJson, sizeof(framesJson), "[]");
+    }
+
+    const TargetSample primary = (valid && targetCount > 0)
+        ? validTargets[0]
+        : TargetSample{0, 0, 0, 0, 0, 0, 0.0f};
+
+    static char payload[1280];
+    int len = snprintf(
+        payload,
+        sizeof(payload),
+        "{\"device_id\":\"%s\",\"ts\":%lu,\"uptime_ms\":%lu,\"wifi_rssi\":%d,"
+        "\"target_count\":%d,\"target_index\":%d,\"target_valid\":%s,"
+        "\"x_mm\":%d,\"y_mm\":%d,\"speed_cms\":%d,\"distance_mm\":%u,"
+        "\"resolution_mm\":%u,\"stable_x_mm\":%d,\"frames\":\"%s\"}",
+        DEVICE_ID,
+        currentEpochSec(),
+        millis(),
+        static_cast<int>(WiFi.RSSI()),
+        targetCount,
+        primary.targetIndex,
+        valid ? "true" : "false",
+        primary.xMm,
+        primary.yMm,
+        primary.speedCms,
+        primary.distMm,
+        primary.resMm,
+        lastStableX,
+        framesJson
+    );
+
+    if (len > 0 && static_cast<size_t>(len) < sizeof(payload)) {
+        mqttClient.publish(TOPIC_TELEMETRY, payload);
+    }
+}
+
+void onMqttMessage(char *topic, byte *payload, unsigned int length) {
+    if (strcmp(topic, TOPIC_CMD) != 0) {
+        return;
+    }
+    char msg[192];
+    size_t copyLen = min<size_t>(length, sizeof(msg) - 1);
+    memcpy(msg, payload, copyLen);
+    msg[copyLen] = '\0';
+
     unsigned long now = millis();
+    if (strstr(msg, "\"stop\"") != nullptr || strstr(msg, "\"stream\":false") != nullptr) {
+        streamActiveUntilMs = 0;
+        Serial.println("[MQTT] Stream lease stopped by viewer");
+        return;
+    }
 
-    if (trackedValidTarget) {
-        int targetX = constrain(primaryTarget.x, MIN_X_MM, MAX_X_MM);
+    if (strstr(msg, "\"clear_history\"") != nullptr) {
+        ramLogCount = 0;
+        if (fsReady && LittleFS.exists(LOG_FILE_PATH)) {
+            LittleFS.remove(LOG_FILE_PATH);
+        }
+        Serial.println("[History] Cleared local 24h log");
+        return;
+    }
 
-        // Apply deadband to reduce jitter when stationary
+    if (strstr(msg, "\"ping\"") != nullptr || strstr(msg, "\"stream\":true") != nullptr) {
+        bool wasStreaming = isStreamActive(now);
+        streamActiveUntilMs = now + STREAM_LEASE_MS;
+        if (!wasStreaming) {
+            Serial.println("[MQTT] Viewer active -> starting on-demand telemetry stream");
+            pendingHistorySync = true;
+        }
+    }
+
+    if (strstr(msg, "\"sync_history\"") != nullptr) {
+        pendingHistorySync = true;
+    }
+}
+
+void ensureWifiAndMqtt(unsigned long now) {
+    if (WiFi.status() != WL_CONNECTED) {
+        if (lastWifiAttempt == 0 || (now - lastWifiAttempt >= WIFI_RETRY_MS)) {
+            lastWifiAttempt = now;
+            Serial.printf("[WiFi] Connecting to %s...\n", WIFI_SSID);
+            WiFi.begin(WIFI_SSID, WIFI_PASS);
+        }
+        return;
+    }
+
+    if (!mqttClient.connected()) {
+        if (lastMqttAttempt == 0 || (now - lastMqttAttempt >= MQTT_RETRY_MS)) {
+            lastMqttAttempt = now;
+            String clientId = String("monitorx-") + DEVICE_ID + "-" + String(random(0xffff), HEX);
+            Serial.printf("[MQTT] Connecting to %s:%u...\n", MQTT_HOST, MQTT_PORT);
+            if (mqttClient.connect(clientId.c_str(), MQTT_USER, MQTT_PASS)) {
+                mqttClient.subscribe(TOPIC_CMD);
+                Serial.printf("[MQTT] Connected & subscribed to %s\n", TOPIC_CMD);
+            } else {
+                Serial.printf("[MQTT] Connect failed, rc=%d\n", mqttClient.state());
+            }
+        }
+        return;
+    }
+
+    mqttClient.loop();
+}
+
+void enableLD2450MultiTarget() {
+    static const uint8_t CMD_ENABLE_CFG[] = {0xFD, 0xFC, 0xFB, 0xFA, 0x04, 0x00, 0xFF, 0x00, 0x01, 0x00, 0x04, 0x03, 0x02, 0x01};
+    static const uint8_t CMD_MULTI_TARGET[] = {0xFD, 0xFC, 0xFB, 0xFA, 0x02, 0x00, 0x90, 0x00, 0x04, 0x03, 0x02, 0x01};
+    static const uint8_t CMD_END_CFG[] = {0xFD, 0xFC, 0xFB, 0xFA, 0x02, 0x00, 0xFE, 0x00, 0x04, 0x03, 0x02, 0x01};
+
+    Serial2.write(CMD_ENABLE_CFG, sizeof(CMD_ENABLE_CFG));
+    delay(50);
+    Serial2.write(CMD_MULTI_TARGET, sizeof(CMD_MULTI_TARGET));
+    delay(50);
+    Serial2.write(CMD_END_CFG, sizeof(CMD_END_CFG));
+    delay(50);
+    while (Serial2.available()) {
+        Serial2.read();
+    }
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(200);
+
+    fsReady = LittleFS.begin(true);
+    Serial.printf("[Storage] LittleFS %s\n", fsReady ? "mounted" : "mount failed");
+
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - start < 8000)) {
+        delay(250);
+        Serial.print(".");
+    }
+    Serial.println();
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("[WiFi] Connected IP: %s\n", WiFi.localIP().toString().c_str());
+        configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    }
+
+    tlsClient.setInsecure(); // HiveMQ Cloud TLS without embedding expiring CA bundle
+    mqttClient.setServer(MQTT_HOST, MQTT_PORT);
+    mqttClient.setBufferSize(2048);
+    mqttClient.setCallback(onMqttMessage);
+
+    Serial2.begin(256000, SERIAL_8N1, RADAR_RX_PIN, RADAR_TX_PIN);
+    ld2450.begin(Serial2);
+    ld2450.setNumberOfTargets(LD2450_MAX_SENSOR_TARGETS);
+    enableLD2450MultiTarget();
+
+    Serial.println("System Initialized: HiveMQ On-Demand + 24h Local Log Active");
+}
+
+void loop() {
+    unsigned long now = millis();
+    ensureWifiAndMqtt(now);
+
+    int foundTargets = ld2450.read();
+    int validCount = 0;
+
+    if (foundTargets > 0) {
+        for (int i = 0; i < LD2450_MAX_SENSOR_TARGETS; i++) {
+            LD2450::RadarTarget target = ld2450.getTarget(i);
+            if (!target.valid) {
+                continue;
+            }
+
+            int16_t xMm = decodeLD2450Signed(target.x);
+            if (INVERT_X_AXIS) {
+                xMm = static_cast<int16_t>(-xMm);
+            }
+            int16_t yMm = decodeLD2450Signed(target.y);
+            int16_t speedCms = decodeLD2450Signed(target.speed);
+            if (yMm <= 0 || yMm > 6000 || abs(xMm) > 6000) {
+                continue;
+            }
+
+            uint16_t distMm = static_cast<uint16_t>(lroundf(hypotf(xMm, yMm)));
+            float angleDeg = atan2f(static_cast<float>(xMm), static_cast<float>(yMm)) * (180.0f / PI);
+
+            validTargets[validCount++] = TargetSample{
+                i,
+                xMm,
+                yMm,
+                speedCms,
+                distMm,
+                target.resolution,
+                angleDeg
+            };
+        }
+    }
+
+    // Local 24h event + 1-min summary logging (always active even with no MQTT viewer)
+    if (validCount > 0) {
+        noTargetSinceMs = 0;
+        int targetX = constrain(validTargets[0].xMm, MIN_X_MM, MAX_X_MM);
         if (!hasStableX || abs(targetX - lastStableX) >= DEADBAND_MM) {
             lastStableX = targetX;
             hasStableX = true;
         }
 
-        float angleDeg = atan2f(static_cast<float>(primaryTarget.x), static_cast<float>(primaryTarget.y)) * (180.0f / PI);
-
-        if (now - lastTargetUpdate >= UPDATE_INTERVAL_MS) {
-            lastTargetUpdate = now;
-            Serial.printf("Target %d -> X: %d mm (stable: %d mm) | Y: %d mm | Dist: %u mm | Angle: %.1f deg\n",
-                          primaryIndex, primaryTarget.x, lastStableX, primaryTarget.y, primaryTarget.distance, angleDeg);
+        if (validCount == pendingCount) {
+            pendingCountStreak++;
+        } else {
+            pendingCount = validCount;
+            pendingCountStreak = 1;
         }
+        bool countStableChanged = (validCount != lastLoggedCount) && (pendingCountStreak >= COUNT_DEBOUNCE_READS);
+        bool notableChange = !hasLoggedState || !lastLoggedValid || countStableChanged;
+        if (!notableChange) {
+            for (int idx = 0; idx < validCount; idx++) {
+                if (fabsf(validTargets[idx].angleDeg - lastLoggedAngles[idx]) >= ANGLE_CHANGE_THRESHOLD_DEG) {
+                    notableChange = true;
+                    break;
+                }
+            }
+        }
+        bool summaryDue = (now - lastSummaryLog >= SUMMARY_INTERVAL_MS);
 
-        if (now - lastApiPost >= API_POST_INTERVAL_MS) {
-            lastApiPost = now;
-            sendToAppwrite(
-                true,
-                primaryIndex,
-                validCount,
-                primaryTarget.x,
-                0,
-                primaryTarget.speed,
-                primaryTarget.distance,
-                primaryTarget.resolution,
-                lastStableX,
-                angleDeg
-            );
+        if (notableChange || summaryDue) {
+            const TargetSample &p = validTargets[0];
+            queueLocalLog(HistoryEntry{currentEpochSec(), now, true, validCount, p.xMm, p.yMm, p.distMm, p.angleDeg});
+            hasLoggedState = true;
+            lastLoggedValid = true;
+            lastLoggedCount = validCount;
+            for (int idx = 0; idx < validCount; idx++) {
+                lastLoggedAngles[idx] = validTargets[idx].angleDeg;
+            }
+            lastSummaryLog = now;
         }
     } else {
         hasStableX = false;
-
-        if (now - lastNoTargetMsg >= NO_TARGET_LOG_MS) {
-            Serial.println("Searching... No valid targets in range.");
-            lastNoTargetMsg = now;
+        pendingCount = 0;
+        pendingCountStreak = 0;
+        if (noTargetSinceMs == 0) {
+            noTargetSinceMs = now;
         }
-
-        if (now - lastApiPost >= API_POST_INTERVAL_MS) {
-            lastApiPost = now;
-            sendToAppwrite(false, 0, 0, 0, 0, 0, 0, 0, lastStableX, 0.0f);
+        if (now - lastNoTargetPrint >= 2000) {
+            lastNoTargetPrint = now;
+            Serial.println("Searching... No valid targets in range.");
+        }
+        if (lastLoggedValid && (now - noTargetSinceMs >= MISSING_CONFIRM_MS)) {
+            queueLocalLog(HistoryEntry{currentEpochSec(), now, false, 0, 0, 0, 0, 0.0f});
+            hasLoggedState = true;
+            lastLoggedValid = false;
+            lastLoggedCount = 0;
+            lastSummaryLog = now;
         }
     }
-    delay(500);
+
+    if (now - lastFlashFlush >= FLASH_FLUSH_MS) {
+        lastFlashFlush = now;
+        flushRamLogToFlash();
+    }
+
+    // On-demand MQTT streaming ONLY while a UI viewer lease is active
+    if (pendingHistorySync && mqttClient.connected()) {
+        pendingHistorySync = false;
+        publishHistorySync();
+        publishLiveTelemetry(validCount > 0, validCount);
+        lastLivePublish = now;
+    } else if (isStreamActive(now) && (now - lastLivePublish >= LIVE_PUBLISH_MS)) {
+        lastLivePublish = now;
+        publishLiveTelemetry(validCount > 0, validCount);
+    }
+
+    delay(100);
 }
