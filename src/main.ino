@@ -105,6 +105,7 @@ unsigned long lastLivePublish = 0;
 unsigned long lastFlashFlush = 0;
 unsigned long lastSummaryLog = 0;
 unsigned long lastNoTargetPrint = 0;
+unsigned long lastTargetPrint = 0;
 unsigned long lastEventNotifyMs = 0;
 
 // LD2450 sign-magnitude 16-bit value: top bit set = positive, cleared = negative
@@ -557,16 +558,31 @@ void loop() {
             hasStableX = true;
         }
 
+        if (now - lastTargetPrint >= 1000) {
+            lastTargetPrint = now;
+            const TargetSample &p0 = validTargets[0];
+            Serial.printf(
+                "Detected (%d) -> T%d X: %d mm | Y: %d mm | Dist: %u mm | Angle: %.1f deg\n",
+                validCount,
+                p0.targetIndex,
+                p0.xMm,
+                p0.yMm,
+                p0.distMm,
+                p0.angleDeg
+            );
+        }
+
         if (validCount == pendingCount) {
             pendingCountStreak++;
         } else {
             pendingCount = validCount;
             pendingCountStreak = 1;
         }
-        bool entered = !hasLoggedState || !lastLoggedValid;
-        bool countStableChanged = (validCount != lastLoggedCount) && (pendingCountStreak >= COUNT_DEBOUNCE_READS);
+        bool confirmedPresent = (pendingCountStreak >= COUNT_DEBOUNCE_READS);
+        bool entered = confirmedPresent && (!hasLoggedState || !lastLoggedValid);
+        bool countStableChanged = confirmedPresent && lastLoggedValid && (validCount != lastLoggedCount);
         bool notableChange = entered || countStableChanged;
-        if (!notableChange) {
+        if (!notableChange && confirmedPresent) {
             for (int idx = 0; idx < validCount; idx++) {
                 if (fabsf(validTargets[idx].angleDeg - lastLoggedAngles[idx]) >= ANGLE_CHANGE_THRESHOLD_DEG) {
                     notableChange = true;
@@ -576,7 +592,7 @@ void loop() {
         }
         bool summaryDue = (now - lastSummaryLog >= SUMMARY_INTERVAL_MS);
 
-        if (notableChange || summaryDue) {
+        if (confirmedPresent && (notableChange || summaryDue)) {
             const TargetSample &p = validTargets[0];
             if ((entered || countStableChanged) &&
                 (lastEventNotifyMs == 0 || (now - lastEventNotifyMs >= EVENT_NOTIFY_COOLDOWN_MS))) {
