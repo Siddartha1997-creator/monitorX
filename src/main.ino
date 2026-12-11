@@ -23,6 +23,10 @@ struct RawRadarTarget {
 
 RawRadarTarget radarSlots[MAX_RADAR_TARGETS]{};
 uint8_t radarBuf[30];
+size_t radarBufPos = 0;
+unsigned long radarBytesSeen = 0;
+unsigned long radarFramesReceived = 0;
+unsigned long lastRadarFrameMs = 0;
 
 // MQTT topics
 constexpr char TOPIC_CMD[] = "monitorx/" DEVICE_ID "/cmd";
@@ -103,6 +107,7 @@ unsigned long lastLivePublish = 0;
 unsigned long lastFlashFlush = 0;
 unsigned long lastSummaryLog = 0;
 unsigned long lastNoTargetPrint = 0;
+unsigned long lastTargetPrint = 0;
 
 // LD2450 sign-magnitude 16-bit value: top bit set = positive, cleared = negative
 static int16_t sval(uint8_t lo, uint8_t hi) {
@@ -111,25 +116,56 @@ static int16_t sval(uint8_t lo, uint8_t hi) {
 }
 
 void readRadar() {
-    while (Serial2.available() >= 30) {
-        if (Serial2.read() != 0xAA) {
+    while (Serial2.available() > 0) {
+        uint8_t b = static_cast<uint8_t>(Serial2.read());
+        radarBytesSeen++;
+        if (radarBufPos == 0) {
+            if (b == 0xAA) {
+                radarBuf[radarBufPos++] = b;
+            }
             continue;
         }
-        if (Serial2.peek() != 0xFF) {
+        if (radarBufPos == 1) {
+            if (b == 0xFF) {
+                radarBuf[radarBufPos++] = b;
+            } else {
+                radarBufPos = (b == 0xAA) ? 1 : 0;
+            }
             continue;
         }
-        radarBuf[0] = 0xAA;
-        Serial2.readBytes(radarBuf + 1, 29);
-        if (radarBuf[1] != 0xFF || radarBuf[2] != 0x03 || radarBuf[3] != 0x00 || radarBuf[28] != 0x55 || radarBuf[29] != 0xCC) {
+        if (radarBufPos == 2) {
+            if (b == 0x03) {
+                radarBuf[radarBufPos++] = b;
+            } else {
+                radarBufPos = (b == 0xAA) ? 1 : 0;
+            }
             continue;
         }
-        for (int i = 0; i < MAX_RADAR_TARGETS; i++) {
-            uint8_t *p = radarBuf + 4 + i * 8;
-            radarSlots[i].x = sval(p[0], p[1]);
-            radarSlots[i].y = sval(p[2], p[3]);
-            radarSlots[i].speed = sval(p[4], p[5]);
-            radarSlots[i].resolution = static_cast<uint16_t>(p[6] | (p[7] << 8));
-            radarSlots[i].ok = !(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0 && p[6] == 0 && p[7] == 0);
+        if (radarBufPos == 3) {
+            if (b == 0x00) {
+                radarBuf[radarBufPos++] = b;
+            } else {
+                radarBufPos = (b == 0xAA) ? 1 : 0;
+            }
+            continue;
+        }
+
+        radarBuf[radarBufPos++] = b;
+        if (radarBufPos == 30) {
+            radarBufPos = 0;
+            if (radarBuf[28] != 0x55 || radarBuf[29] != 0xCC) {
+                continue;
+            }
+            radarFramesReceived++;
+            lastRadarFrameMs = millis();
+            for (int i = 0; i < MAX_RADAR_TARGETS; i++) {
+                uint8_t *p = radarBuf + 4 + i * 8;
+                radarSlots[i].x = sval(p[0], p[1]);
+                radarSlots[i].y = sval(p[2], p[3]);
+                radarSlots[i].speed = sval(p[4], p[5]);
+                radarSlots[i].resolution = static_cast<uint16_t>(p[6] | (p[7] << 8));
+                radarSlots[i].ok = !(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0 && p[6] == 0 && p[7] == 0);
+            }
         }
     }
 }
@@ -430,22 +466,6 @@ void ensureWifiAndMqtt(unsigned long now) {
     mqttClient.loop();
 }
 
-void enableLD2450MultiTarget() {
-    static const uint8_t CMD_ENABLE_CFG[] = {0xFD, 0xFC, 0xFB, 0xFA, 0x04, 0x00, 0xFF, 0x00, 0x01, 0x00, 0x04, 0x03, 0x02, 0x01};
-    static const uint8_t CMD_MULTI_TARGET[] = {0xFD, 0xFC, 0xFB, 0xFA, 0x02, 0x00, 0x90, 0x00, 0x04, 0x03, 0x02, 0x01};
-    static const uint8_t CMD_END_CFG[] = {0xFD, 0xFC, 0xFB, 0xFA, 0x02, 0x00, 0xFE, 0x00, 0x04, 0x03, 0x02, 0x01};
-
-    Serial2.write(CMD_ENABLE_CFG, sizeof(CMD_ENABLE_CFG));
-    delay(50);
-    Serial2.write(CMD_MULTI_TARGET, sizeof(CMD_MULTI_TARGET));
-    delay(50);
-    Serial2.write(CMD_END_CFG, sizeof(CMD_END_CFG));
-    delay(50);
-    while (Serial2.available()) {
-        Serial2.read();
-    }
-}
-
 void setup() {
     Serial.begin(115200);
     delay(200);
@@ -474,7 +494,6 @@ void setup() {
 
     Serial2.setRxBufferSize(1024);
     Serial2.begin(256000, SERIAL_8N1, RADAR_RX_PIN, RADAR_TX_PIN);
-    enableLD2450MultiTarget();
 
     Serial.println("System Initialized: HiveMQ On-Demand + 24h Local Log Active");
 }
@@ -521,6 +540,21 @@ void loop() {
             hasStableX = true;
         }
 
+        if (now - lastTargetPrint >= 500) {
+            lastTargetPrint = now;
+            const TargetSample &p0 = validTargets[0];
+            Serial.printf(
+                "Detected (%d) -> T%d X: %d mm | Y: %d mm | Dist: %u mm | Angle: %.1f deg | Speed: %d cm/s\n",
+                validCount,
+                p0.targetIndex,
+                p0.xMm,
+                p0.yMm,
+                p0.distMm,
+                p0.angleDeg,
+                p0.speedCms
+            );
+        }
+
         if (validCount == pendingCount) {
             pendingCountStreak++;
         } else {
@@ -559,7 +593,22 @@ void loop() {
         }
         if (now - lastNoTargetPrint >= 2000) {
             lastNoTargetPrint = now;
-            Serial.println("Searching... No valid targets in range.");
+            if (radarFramesReceived == 0) {
+                Serial.printf(
+                    "Searching... No valid targets in range. (UART2 rxBytes=%lu, frames=0 — check LD2450 5V/GND & RX2=GPIO%d/TX2=GPIO%d)\n",
+                    radarBytesSeen,
+                    RADAR_RX_PIN,
+                    RADAR_TX_PIN
+                );
+            } else {
+                Serial.printf(
+                    "Searching... No valid targets in range. (frames=%lu, T0 ok=%d x=%d y=%d)\n",
+                    radarFramesReceived,
+                    radarSlots[0].ok ? 1 : 0,
+                    radarSlots[0].x,
+                    radarSlots[0].y
+                );
+            }
         }
         if (lastLoggedValid && (now - noTargetSinceMs >= MISSING_CONFIRM_MS)) {
             queueLocalLog(HistoryEntry{currentEpochSec(), now, false, 0, 0, 0, 0, 0.0f});
