@@ -10,7 +10,8 @@ import {
   generateDemoRow,
   loadConfig,
   playSonarPing,
-  saveConfig
+  saveConfig,
+  subscribeAppwriteRealtime
 } from "./utils/radarData";
 
 export default function App({ needRefresh, onUpdateSW }) {
@@ -20,6 +21,7 @@ export default function App({ needRefresh, onUpdateSW }) {
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [rows, setRows] = useState([]);
   const [lastError, setLastError] = useState("");
+  const [realtimeReady, setRealtimeReady] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [, setTick] = useState(0);
@@ -44,9 +46,65 @@ export default function App({ needRefresh, onUpdateSW }) {
 
   useEffect(() => {
     refreshLive();
-    const timer = setInterval(refreshLive, demoMode ? 300 : config.pollMs);
-    return () => clearInterval(timer);
-  }, [refreshLive, demoMode, config.pollMs]);
+
+    if (!demoMode && config.mode === "appwrite") {
+      let unsubscribe = () => {};
+      let cancelled = false;
+
+      subscribeAppwriteRealtime(
+        config,
+        (payload) => {
+          if (cancelled) return;
+          setLastError("");
+          setRealtimeReady(true);
+          setRows((prev) => {
+            const id = payload.$id;
+            const filtered = id ? prev.filter((r) => r.$id !== id) : prev;
+            return [payload, ...filtered].slice(0, 20);
+          });
+        },
+        (err) => {
+          if (!cancelled) {
+            setRealtimeReady(false);
+            setLastError(err?.message || "Realtime connection failed");
+          }
+        }
+      ).then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unsubscribe = fn;
+          setRealtimeReady(true);
+        }
+      });
+
+      return () => {
+        cancelled = true;
+        setRealtimeReady(false);
+        unsubscribe();
+      };
+    }
+
+    setRealtimeReady(false);
+    const intervalMs = demoMode ? 300 : config.pollMs;
+    const timer = setInterval(() => {
+      if (demoMode || document.visibilityState === "visible") {
+        refreshLive();
+      }
+    }, intervalMs);
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        refreshLive();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [refreshLive, demoMode, config]);
 
   useEffect(() => {
     const ageTimer = setInterval(() => setTick((n) => n + 1), 1000);
@@ -99,6 +157,9 @@ export default function App({ needRefresh, onUpdateSW }) {
   } else if (lastError) {
     connLabel = "ERROR";
     connClass = "pill pill-error";
+  } else if (config.mode === "appwrite" && realtimeReady) {
+    connLabel = isFresh ? "REALTIME" : "REALTIME (IDLE)";
+    connClass = isFresh ? "pill pill-live" : "pill pill-stale";
   } else if (latest) {
     connLabel = isFresh ? "LIVE" : "STALE";
     connClass = isFresh ? "pill pill-live" : "pill pill-stale";

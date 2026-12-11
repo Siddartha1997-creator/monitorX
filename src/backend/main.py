@@ -419,7 +419,7 @@ def _handle_list_rows(context, req_headers: dict, endpoint: str, project_id: str
     limit = max(1, min(limit, 100))
 
     queries = [
-        json.dumps({"method": "orderDesc", "attribute": "$createdAt"}),
+        json.dumps({"method": "orderDesc", "attribute": "$updatedAt"}),
         json.dumps({"method": "limit", "values": [limit]}),
     ]
     device_id = query.get("device_id")
@@ -444,18 +444,40 @@ def _handle_list_rows(context, req_headers: dict, endpoint: str, project_id: str
         return _json_res(context, {"error": f"Upstream connection error: {exc.reason}"}, 502)
 
 
+def _sanitize_row_id(raw_id: str) -> str:
+    """Normalize a device_id into a valid Appwrite rowId (1..36 safe chars)."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", str(raw_id or "").strip())
+    cleaned = cleaned.lstrip("._-")[:36]
+    return cleaned or "radar_1"
+
+
 def _handle_ingest(context, body: dict, endpoint: str, project_id: str, database_id: str, table_id: str, api_key: str):
-    """Forward an LD2450 telemetry JSON object to Appwrite TablesDB rows."""
-    url = f"{endpoint}/tablesdb/{database_id}/tables/{table_id}/rows"
+    """Upsert the latest LD2450 snapshot per device_id (or insert if ?mode=insert)."""
+    query = getattr(context.req, "query", None) or {}
+    insert_mode = str(query.get("mode", "")).lower() == "insert" or os.environ.get("UPSERT_BY_DEVICE", "true").lower() == "false"
+
     try:
+        if insert_mode:
+            url = f"{endpoint}/tablesdb/{database_id}/tables/{table_id}/rows"
+            status, _ = _appwrite_request(
+                "POST",
+                url,
+                project_id,
+                api_key,
+                {"rowId": "unique()", "data": body},
+            )
+            return _json_res(context, {"ok": True, "mode": "insert"}, status)
+
+        row_id = _sanitize_row_id(body.get("device_id", "radar_1"))
+        url = f"{endpoint}/tablesdb/{database_id}/tables/{table_id}/rows/{urllib.parse.quote(row_id, safe='')}"
         status, _ = _appwrite_request(
-            "POST",
+            "PUT",
             url,
             project_id,
             api_key,
-            {"rowId": "unique()", "data": body},
+            {"data": body},
         )
-        return _json_res(context, {"ok": True}, status)
+        return _json_res(context, {"ok": True, "mode": "upsert", "row_id": row_id}, status)
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
         if hasattr(context, "error"):

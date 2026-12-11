@@ -23,8 +23,8 @@ export default function SettingsModal({ open, config, onClose, onSave }) {
       databaseId: form.databaseId.trim() || DEFAULTS.databaseId,
       tableId: form.tableId.trim() || DEFAULTS.tableId,
       deviceId: form.deviceId.trim(),
-      pollMs: Number(form.pollMs) || 2000,
-      staleSec: Number(form.staleSec) || 20
+      pollMs: Number(form.pollMs) || 5000,
+      staleSec: Number(form.staleSec) || 75
     });
     onClose();
   };
@@ -46,8 +46,8 @@ export default function SettingsModal({ open, config, onClose, onSave }) {
         <label className="field">
           <span>Data Source Mode</span>
           <select value={form.mode} onChange={(e) => updateField("mode", e.target.value)}>
-            <option value="function">Appwrite Function API (Recommended)</option>
-            <option value="appwrite">Direct Appwrite TablesDB REST</option>
+            <option value="function">Appwrite Function API (Smart Poll)</option>
+            <option value="appwrite">Appwrite Realtime WebSocket (0 Function Calls)</option>
           </select>
         </label>
 
@@ -121,14 +121,16 @@ export default function SettingsModal({ open, config, onClose, onSave }) {
             />
           </label>
           <label className="field">
-            <span>Poll Interval</span>
+            <span>{form.mode === "appwrite" ? "Fallback Refresh" : "Poll Interval"}</span>
             <select
               value={form.pollMs}
               onChange={(e) => updateField("pollMs", Number(e.target.value))}
+              disabled={form.mode === "appwrite"}
             >
-              <option value={1000}>1 second</option>
               <option value={2000}>2 seconds</option>
               <option value={5000}>5 seconds</option>
+              <option value={10000}>10 seconds</option>
+              <option value={30000}>30 seconds</option>
             </select>
           </label>
         </div>
@@ -141,7 +143,7 @@ export default function SettingsModal({ open, config, onClose, onSave }) {
           >
             <option value={15}>15 seconds</option>
             <option value={30}>30 seconds</option>
-            <option value={60}>60 seconds</option>
+            <option value={75}>75 seconds (60s heartbeat)</option>
             <option value={300}>5 minutes</option>
           </select>
         </label>

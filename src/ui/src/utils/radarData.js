@@ -1,3 +1,5 @@
+import { Channel, Client, Query, Realtime, TablesDB } from "appwrite";
+
 export const DEFAULTS = {
   mode: "function",
   functionUrl: "https://monitorx.sgp.appwrite.run/rows",
@@ -7,11 +9,11 @@ export const DEFAULTS = {
   databaseId: "6b1501790037f8095c02",
   tableId: "6b1501dd001a9ac98983",
   deviceId: "",
-  pollMs: 2000,
-  staleSec: 20
+  pollMs: 5000,
+  staleSec: 75
 };
 
-const STORAGE_KEY = "monitorx_radar_cfg_v1";
+const STORAGE_KEY = "monitorx_radar_cfg_v2";
 
 export function loadConfig() {
   try {
@@ -75,7 +77,7 @@ export function extractTargetFromRow(row) {
 
   return {
     id: row.$id || row.id || "",
-    createdAt: row.$createdAt || row.recorded_at || new Date().toISOString(),
+    createdAt: row.$updatedAt || row.$createdAt || row.recorded_at || new Date().toISOString(),
     deviceId: row.device_id || "radar_1",
     valid,
     targetIndex: row.target_index ?? 0,
@@ -214,41 +216,65 @@ export function generateDemoRow() {
   };
 }
 
-export async function fetchRadarRows(cfg) {
-  let url;
-  const headers = {};
+function buildAppwriteClient(cfg) {
+  return new Client()
+    .setEndpoint(cfg.appwriteEndpoint.replace(/\/+$/, ""))
+    .setProject(cfg.projectId);
+}
 
+export async function fetchRadarRows(cfg) {
   if (cfg.mode === "appwrite") {
-    const base = cfg.appwriteEndpoint.replace(/\/+$/, "");
-    const params = new URLSearchParams();
-    params.append("queries[]", JSON.stringify({ method: "orderDesc", attribute: "$createdAt" }));
-    params.append("queries[]", JSON.stringify({ method: "limit", values: [20] }));
+    const client = buildAppwriteClient(cfg);
+    const tablesDB = new TablesDB(client);
+    const queries = [Query.orderDesc("$updatedAt"), Query.limit(20)];
     if (cfg.deviceId.trim()) {
-      params.append(
-        "queries[]",
-        JSON.stringify({ method: "equal", attribute: "device_id", values: [cfg.deviceId.trim()] })
-      );
+      queries.push(Query.equal("device_id", cfg.deviceId.trim()));
     }
-    url = `${base}/tablesdb/${cfg.databaseId}/tables/${cfg.tableId}/rows?${params.toString()}`;
-    headers["X-Appwrite-Project"] = cfg.projectId;
-  } else {
-    const parsed = new URL(cfg.functionUrl);
-    parsed.searchParams.set("limit", "20");
-    if (cfg.deviceId.trim()) {
-      parsed.searchParams.set("device_id", cfg.deviceId.trim());
-    }
-    url = parsed.toString();
-    if (cfg.readSecret.trim()) {
-      headers["x-read-secret"] = cfg.readSecret.trim();
-    }
+    const res = await tablesDB.listRows({
+      databaseId: cfg.databaseId,
+      tableId: cfg.tableId,
+      queries
+    });
+    return Array.isArray(res.rows) ? res.rows : [];
   }
 
-  const res = await fetch(url, { headers, cache: "no-store" });
+  const parsed = new URL(cfg.functionUrl);
+  parsed.searchParams.set("limit", "20");
+  if (cfg.deviceId.trim()) {
+    parsed.searchParams.set("device_id", cfg.deviceId.trim());
+  }
+  const headers = {};
+  if (cfg.readSecret.trim()) {
+    headers["x-read-secret"] = cfg.readSecret.trim();
+  }
+
+  const res = await fetch(parsed.toString(), { headers, cache: "no-store" });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || data.message || `HTTP ${res.status}`);
   }
   return Array.isArray(data.rows) ? data.rows : [];
+}
+
+export async function subscribeAppwriteRealtime(cfg, onRowEvent, onError) {
+  const client = buildAppwriteClient(cfg);
+  const realtime = new Realtime(client);
+  const channel = Channel.tablesdb(cfg.databaseId).table(cfg.tableId).row();
+
+  try {
+    const subscription = await realtime.subscribe(channel, (event) => {
+      const payload = event?.payload;
+      if (!payload || typeof payload !== "object") return;
+      if (cfg.deviceId.trim() && payload.device_id !== cfg.deviceId.trim()) return;
+      onRowEvent(payload);
+    });
+    return async () => {
+      await subscription.unsubscribe().catch(() => {});
+    };
+  } catch (err) {
+    onError?.(err);
+    return async () => {};
+  }
 }
 
 export function formatAge(ms) {
