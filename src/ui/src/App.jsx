@@ -14,9 +14,7 @@ import {
   playSonarPing,
   saveConfig,
   sendPresenceNotification,
-  subscribeAppwriteRealtime,
-  subscribeWebPush,
-  unsubscribeWebPush
+  subscribeAppwriteRealtime
 } from "./utils/radarData";
 
 const ALERTS_STORAGE_KEY = "monitorx_alerts_enabled";
@@ -222,18 +220,6 @@ export default function App({ needRefresh, onUpdateSW }) {
     return () => clearTimeout(t);
   }, [alertBanner]);
 
-  useEffect(() => {
-    if (
-      alertsEnabled &&
-      config.functionUrl?.trim() &&
-      typeof window !== "undefined" &&
-      "Notification" in window &&
-      Notification.permission === "granted"
-    ) {
-      subscribeWebPush(config);
-    }
-  }, [alertsEnabled, config]);
-
   const latest = useMemo(() => (rows.length ? extractTargetFromRow(rows[0]) : null), [rows]);
   const lastRowTimeMs = useMemo(() => {
     if (!latest) return null;
@@ -297,7 +283,6 @@ export default function App({ needRefresh, onUpdateSW }) {
       } catch {}
       setAlertsEnabled(false);
       setAlertBanner(null);
-      await unsubscribeWebPush(config);
       return;
     }
 
@@ -309,7 +294,7 @@ export default function App({ needRefresh, onUpdateSW }) {
     if (typeof window === "undefined" || !("Notification" in window)) {
       setAlertBanner({
         title: "In-app alerts enabled",
-        body: "On iPhone, Share -> Add to Home Screen for iOS Push Notifications."
+        body: "On iPhone, Share -> Add to Home Screen for iOS system notifications."
       });
       return;
     }
@@ -319,24 +304,11 @@ export default function App({ needRefresh, onUpdateSW }) {
       perm = await Notification.requestPermission();
     }
     if (perm === "granted") {
-      const pushRes = await subscribeWebPush(config);
-      if (pushRes.ok) {
-        setAlertBanner({
-          title: "Background Push Enabled",
-          body: "Lock-screen alerts will fire even when this PWA is closed."
-        });
-      } else if (pushRes.reason === "no_backend_url") {
-        setAlertBanner({
-          title: "Open-app alerts enabled",
-          body: "Add Push Backend URL in Settings > Advanced for closed-app alerts."
-        });
-      } else {
-        setAlertBanner({
-          title: "Open-app alerts enabled",
-          body: `Background push note: ${pushRes.reason}`
-        });
-      }
-      sendPresenceNotification("MonitorX Alerts Enabled", "Watching radar for new arrivals.");
+      setAlertBanner({
+        title: "Alerts enabled",
+        body: "You will be notified on new presence events."
+      });
+      sendPresenceNotification("MonitorX Alerts Enabled", "Watching radar for presence events.");
     } else {
       setAlertBanner({
         title: "In-app alerts enabled",
