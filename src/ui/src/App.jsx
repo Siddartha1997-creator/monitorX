@@ -42,6 +42,7 @@ export default function App({ needRefresh, onUpdateSW }) {
   const audioCtxRef = useRef(null);
   const wasDetectedRef = useRef(false);
   const prevCountRef = useRef(0);
+  const prevMqttCountRef = useRef(0);
   const lastNotifyAtRef = useRef(0);
   const soundEnabledRef = useRef(soundEnabled);
   const alertsEnabledRef = useRef(alertsEnabled);
@@ -99,15 +100,30 @@ export default function App({ needRefresh, onUpdateSW }) {
           }
         },
         onEvent: (evt) => {
+          if (evt?.event === "cleared") {
+            prevMqttCountRef.current = 0;
+            return;
+          }
           if (evt?.event !== "entered" && evt?.event !== "count_changed") return;
+
+          const count = Number(evt.target_count || 1);
+          const isNewArrival = evt.event === "entered" || count > prevMqttCountRef.current;
+          prevMqttCountRef.current = count;
+          if (!isNewArrival) return;
+
           if (soundEnabledRef.current) {
             playSonarPing(audioCtxRef);
           }
           if (alertsEnabledRef.current) {
-            const count = Number(evt.target_count || 1);
-            const title = count === 1 ? "Person Detected" : `${count} People Detected`;
             const distM = ((Number(evt.distance_mm) || 0) / 1000).toFixed(2);
-            const body = `${distM} m · X: ${evt.x_mm ?? 0} mm, Y: ${evt.y_mm ?? 0} mm`;
+            const title =
+              evt.event === "entered" && count > 1
+                ? `${count} people in proximity`
+                : "New person in proximity";
+            const body =
+              count > 1
+                ? `${count} people in range · Closest at ${distM} m`
+                : `${distM} m away · X: ${evt.x_mm ?? 0} mm, Y: ${evt.y_mm ?? 0} mm`;
             setAlertBanner({ title, body });
             sendPresenceNotification(title, body);
           }
@@ -235,15 +251,22 @@ export default function App({ needRefresh, onUpdateSW }) {
       alertsEnabled &&
       isLiveEvent &&
       detectedNow &&
-      (prevCountRef.current === 0 || liveCount !== prevCountRef.current)
+      (prevCountRef.current === 0 || liveCount > prevCountRef.current)
     ) {
       const nowMs = Date.now();
       if (nowMs - lastNotifyAtRef.current >= 8000) {
         lastNotifyAtRef.current = nowMs;
-        const title = liveCount === 1 ? "Person Detected" : `${liveCount} People Detected`;
-        const body = latest?.valid
-          ? `${(latest.distanceMm / 1000).toFixed(2)} m · X: ${latest.x} mm, Y: ${latest.y} mm`
-          : `${latest?.deviceId || "Radar"} detected presence`;
+        const title =
+          prevCountRef.current === 0 && liveCount > 1
+            ? `${liveCount} people in proximity`
+            : "New person in proximity";
+        const distM = latest?.valid ? (latest.distanceMm / 1000).toFixed(2) : null;
+        const body =
+          liveCount > 1 && distM
+            ? `${liveCount} people in range · Closest at ${distM} m`
+            : latest?.valid
+              ? `${distM} m away · X: ${latest.x} mm, Y: ${latest.y} mm`
+              : `${latest?.deviceId || "Radar"} detected movement`;
         setAlertBanner({ title, body });
         sendPresenceNotification(title, body);
       }
