@@ -434,6 +434,102 @@ export function formatAge(ms) {
   return `${Math.floor(min / 60)}h ${min % 60}m ago`;
 }
 
+export function resolvePushBaseUrl(cfg) {
+  const raw = (cfg?.functionUrl || "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    const cleanedPath = u.pathname.replace(/\/(rows|telemetry|ingest)\/?$/i, "").replace(/\/+$/, "");
+    return `${u.origin}${cleanedPath}`;
+  } catch {
+    return "";
+  }
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i++) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+export async function subscribeWebPush(cfg) {
+  if (
+    typeof window === "undefined" ||
+    !("serviceWorker" in navigator) ||
+    !("PushManager" in window)
+  ) {
+    return { supported: false, ok: false, reason: "PushManager unsupported" };
+  }
+  const base = resolvePushBaseUrl(cfg);
+  if (!base) {
+    return { supported: true, ok: false, reason: "no_backend_url" };
+  }
+
+  try {
+    const keyRes = await fetch(`${base}/push/vapid-public-key`, { cache: "no-store" });
+    const keyData = await keyRes.json().catch(() => ({}));
+    if (!keyRes.ok || !keyData.publicKey) {
+      return {
+        supported: true,
+        ok: false,
+        reason: keyData.error || `HTTP ${keyRes.status}`
+      };
+    }
+
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(keyData.publicKey)
+      });
+    }
+
+    const deviceId = (cfg.mqttDeviceId || cfg.deviceId || "radar_1").trim();
+    const saveRes = await fetch(`${base}/push/subscribe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: deviceId, subscription: sub.toJSON() })
+    });
+    const saveData = await saveRes.json().catch(() => ({}));
+    if (!saveRes.ok) {
+      return {
+        supported: true,
+        ok: false,
+        reason: saveData.error || `HTTP ${saveRes.status}`
+      };
+    }
+    return { supported: true, ok: true };
+  } catch (err) {
+    return { supported: true, ok: false, reason: err?.message || "Push subscribe failed" };
+  }
+}
+
+export async function unsubscribeWebPush(cfg) {
+  if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = await reg?.pushManager?.getSubscription();
+    if (!sub) return;
+    const base = resolvePushBaseUrl(cfg);
+    if (base) {
+      await fetch(`${base}/push/unsubscribe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ endpoint: sub.endpoint })
+      }).catch(() => {});
+    }
+    await sub.unsubscribe();
+  } catch {
+    // Ignore cleanup failures
+  }
+}
+
 export async function sendPresenceNotification(title, body) {
   if (typeof window === "undefined" || !("Notification" in window)) {
     return false;

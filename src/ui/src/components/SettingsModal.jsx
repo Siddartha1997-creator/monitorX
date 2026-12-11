@@ -186,6 +186,18 @@ export default function SettingsModal({ open, config, onClose, onSave, onClear }
                       placeholder="radar_1"
                     />
                   </label>
+                  <label className="field">
+                    <span>Push Backend URL (optional, for closed-app alerts)</span>
+                    <input
+                      type="url"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      value={form.functionUrl}
+                      onChange={(e) => updateField("functionUrl", e.target.value)}
+                      placeholder="https://your-function.appwrite.run"
+                    />
+                  </label>
                 </>
               )}
 

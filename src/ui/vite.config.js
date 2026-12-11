@@ -6,10 +6,14 @@ export default defineConfig({
   plugins: [
     react(),
     VitePWA({
+      strategies: "injectManifest",
+      srcDir: "src",
+      filename: "sw.js",
       registerType: "autoUpdate",
       includeAssets: ["icon.svg", "icon-192.png", "icon-512.png"],
       devOptions: {
-        enabled: true
+        enabled: true,
+        type: "module"
       },
       manifest: {
         name: "MonitorX Radar",
@@ -42,14 +46,8 @@ export default defineConfig({
           }
         ]
       },
-      workbox: {
-        globPatterns: ["**/*.{js,css,html,ico,png,svg,webmanifest}"],
-        runtimeCaching: [
-          {
-            urlPattern: /^https:\/\/.*\.appwrite\.(run|io)\/.*/i,
-            handler: "NetworkOnly"
-          }
-        ]
+      injectManifest: {
+        globPatterns: ["**/*.{js,css,html,ico,png,svg,webmanifest}"]
       }
     })
   ]

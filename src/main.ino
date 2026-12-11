@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <HTTPClient.h>
 #include <LittleFS.h>
 #include <PubSubClient.h>
 #include <WiFi.h>
@@ -51,6 +52,7 @@ constexpr unsigned long SUMMARY_INTERVAL_MS = 60000;
 constexpr float ANGLE_CHANGE_THRESHOLD_DEG = 15.0f;
 constexpr int COUNT_DEBOUNCE_READS = 2;
 constexpr unsigned long EVENT_NOTIFY_COOLDOWN_MS = 8000;
+constexpr unsigned long PUSH_NOTIFY_COOLDOWN_MS = 15000;
 
 // 24h local log settings on LittleFS
 constexpr char LOG_FILE_PATH[] = "/radar_24h.jsonl";
@@ -107,6 +109,7 @@ unsigned long lastSummaryLog = 0;
 unsigned long lastNoTargetPrint = 0;
 unsigned long lastTargetPrint = 0;
 unsigned long lastEventNotifyMs = 0;
+unsigned long lastWebPushMs = 0;
 
 // LD2450 sign-magnitude 16-bit value: top bit set = positive, cleared = negative
 static int16_t sval(uint8_t lo, uint8_t hi) {
@@ -400,6 +403,55 @@ void publishPresenceEvent(const char *eventType, int targetCount, const TargetSa
     }
 }
 
+void triggerWebPush(const char *eventType, int targetCount, const TargetSample *primary) {
+    if (WiFi.status() != WL_CONNECTED || INGEST_URL[0] == '\0' || DEVICE_SECRET[0] == '\0') {
+        return;
+    }
+    String base = String(INGEST_URL);
+    base.trim();
+    while (base.endsWith("/")) {
+        base.remove(base.length() - 1);
+    }
+    if (base.endsWith("/rows")) {
+        base.remove(base.length() - 5);
+    } else if (base.endsWith("/ingest")) {
+        base.remove(base.length() - 7);
+    }
+    String pushUrl = base + "/push/send";
+
+    int x = primary ? primary->xMm : 0;
+    int y = primary ? primary->yMm : 0;
+    uint16_t dist = primary ? primary->distMm : 0;
+    char body[224];
+    int len = snprintf(
+        body,
+        sizeof(body),
+        "{\"device_id\":\"%s\",\"event\":\"%s\",\"target_count\":%d,\"x_mm\":%d,\"y_mm\":%d,\"distance_mm\":%u}",
+        DEVICE_ID,
+        eventType,
+        targetCount,
+        x,
+        y,
+        dist
+    );
+    if (len <= 0 || static_cast<size_t>(len) >= sizeof(body)) {
+        return;
+    }
+
+    WiFiClientSecure pushTls;
+    pushTls.setInsecure();
+    HTTPClient http;
+    http.setTimeout(3500);
+    if (!http.begin(pushTls, pushUrl)) {
+        return;
+    }
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("x-device-secret", DEVICE_SECRET);
+    int code = http.POST(reinterpret_cast<uint8_t *>(body), static_cast<size_t>(len));
+    Serial.printf("[Push] %s -> HTTP %d\n", eventType, code);
+    http.end();
+}
+
 void onMqttMessage(char *topic, byte *payload, unsigned int length) {
     if (strcmp(topic, TOPIC_CMD) != 0) {
         return;
@@ -594,10 +646,16 @@ void loop() {
 
         if (confirmedPresent && (notableChange || summaryDue)) {
             const TargetSample &p = validTargets[0];
+            bool countIncreased = countStableChanged && (validCount > lastLoggedCount);
             if ((entered || countStableChanged) &&
                 (lastEventNotifyMs == 0 || (now - lastEventNotifyMs >= EVENT_NOTIFY_COOLDOWN_MS))) {
                 lastEventNotifyMs = now;
                 publishPresenceEvent(entered ? "entered" : "count_changed", validCount, &p);
+            }
+            if ((entered || countIncreased) &&
+                (lastWebPushMs == 0 || (now - lastWebPushMs >= PUSH_NOTIFY_COOLDOWN_MS))) {
+                lastWebPushMs = now;
+                triggerWebPush(entered ? "entered" : "count_changed", validCount, &p);
             }
             queueLocalLog(HistoryEntry{currentEpochSec(), now, true, validCount, p.xMm, p.yMm, p.distMm, p.angleDeg});
             hasLoggedState = true;

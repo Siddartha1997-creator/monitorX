@@ -1,1 +1,2 @@
-# Uses Python standard library (urllib) only — no external packages required.
+# Uses Python standard library (urllib) plus pywebpush for closed-app Web Push (VAPID).
+pywebpush>=2.0.0

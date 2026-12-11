@@ -1,6 +1,7 @@
 from datetime import datetime
 from email.parser import BytesParser
 from email.policy import default as email_policy
+import hashlib
 import hmac
 import json
 import os
@@ -28,6 +29,7 @@ BASE_DIR = Path(__file__).resolve().parent
 SCHEMAS_DIR = BASE_DIR / "schemas"
 SAMPLES_DIR = BASE_DIR / "samples"
 ISO_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")
+_PUSH_TABLE_READY = False
 
 COLUMN_SPECS = {
     "varchar": ("varchar", ("key", "size", "required", "default", "array", "encrypt")),
@@ -489,6 +491,230 @@ def _handle_ingest(context, body: dict, endpoint: str, project_id: str, database
         return _json_res(context, {"error": f"Upstream connection error: {exc.reason}"}, 502)
 
 
+def _push_row_id(sub_endpoint: str) -> str:
+    """Return a deterministic <=36 char rowId for a Web Push endpoint."""
+    return "push_" + hashlib.sha256(sub_endpoint.encode("utf-8")).hexdigest()[:30]
+
+
+def _ensure_push_table(endpoint: str, project_id: str, database_id: str, push_table_id: str, api_key: str):
+    """Ensure the push subscriptions table and columns exist in Appwrite TablesDB."""
+    global _PUSH_TABLE_READY
+    if _PUSH_TABLE_READY:
+        return
+
+    table_url = f"{endpoint}/tablesdb/{database_id}/tables/{urllib.parse.quote(push_table_id, safe='')}"
+    try:
+        _appwrite_request("GET", table_url, project_id, api_key)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        tables_url = f"{endpoint}/tablesdb/{database_id}/tables"
+        try:
+            _appwrite_request(
+                "POST",
+                tables_url,
+                project_id,
+                api_key,
+                {"tableId": push_table_id, "name": "Push Subscriptions"},
+            )
+        except urllib.error.HTTPError as create_exc:
+            if create_exc.code != 409:
+                raise
+
+    push_cols = [
+        ("push", {"key": "device_id", "type": "varchar", "size": 64, "required": False}),
+        ("push", {"key": "endpoint", "type": "text", "required": False}),
+        ("push", {"key": "subscription", "type": "text", "required": False}),
+    ]
+    res, status = _provision_columns(None, push_cols, endpoint, project_id, database_id, push_table_id, api_key)
+    if status >= 400 and res.get("failed"):
+        raise RuntimeError(f"Failed to provision push table columns: {res['failed']}")
+    _PUSH_TABLE_READY = True
+
+
+def _handle_push_vapid_public_key(context):
+    """Return the public VAPID key used by browser PushManager.subscribe()."""
+    public_key = os.environ.get("VAPID_PUBLIC_KEY", "").strip()
+    if not public_key:
+        return _json_res(context, {"ok": False, "error": "VAPID_PUBLIC_KEY not configured on server"}, 501)
+    return _json_res(context, {"ok": True, "publicKey": public_key})
+
+
+def _handle_push_subscribe(
+    context,
+    body: dict,
+    endpoint: str,
+    project_id: str,
+    database_id: str,
+    push_table_id: str,
+    api_key: str,
+):
+    """Save or update a browser Web Push subscription in Appwrite TablesDB."""
+    sub = body.get("subscription") if isinstance(body.get("subscription"), dict) else body
+    sub_endpoint = str(sub.get("endpoint") or "").strip() if isinstance(sub, dict) else ""
+    keys = sub.get("keys") if isinstance(sub, dict) else None
+    if (
+        not sub_endpoint.startswith("https://")
+        or not isinstance(keys, dict)
+        or not keys.get("p256dh")
+        or not keys.get("auth")
+    ):
+        return _json_res(context, {"error": "Invalid Web Push subscription payload"}, 400)
+
+    device_id = str(body.get("device_id") or "radar_1").strip()[:64] or "radar_1"
+    _ensure_push_table(endpoint, project_id, database_id, push_table_id, api_key)
+
+    row_id = _push_row_id(sub_endpoint)
+    row_url = (
+        f"{endpoint}/tablesdb/{database_id}/tables/"
+        f"{urllib.parse.quote(push_table_id, safe='')}/rows/{row_id}"
+    )
+    status, _ = _appwrite_request(
+        "PUT",
+        row_url,
+        project_id,
+        api_key,
+        {
+            "data": {
+                "device_id": device_id,
+                "endpoint": sub_endpoint,
+                "subscription": json.dumps(sub),
+            }
+        },
+    )
+    return _json_res(context, {"ok": True, "row_id": row_id, "device_id": device_id}, status)
+
+
+def _handle_push_unsubscribe(
+    context,
+    body: dict,
+    endpoint: str,
+    project_id: str,
+    database_id: str,
+    push_table_id: str,
+    api_key: str,
+):
+    """Remove a browser Web Push subscription from Appwrite TablesDB."""
+    sub = body.get("subscription") if isinstance(body.get("subscription"), dict) else {}
+    sub_endpoint = str(body.get("endpoint") or sub.get("endpoint") or "").strip()
+    if not sub_endpoint:
+        return _json_res(context, {"error": "Missing subscription endpoint"}, 400)
+
+    row_id = _push_row_id(sub_endpoint)
+    row_url = (
+        f"{endpoint}/tablesdb/{database_id}/tables/"
+        f"{urllib.parse.quote(push_table_id, safe='')}/rows/{row_id}"
+    )
+    try:
+        _appwrite_request("DELETE", row_url, project_id, api_key)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+    return _json_res(context, {"ok": True})
+
+
+def _handle_push_send(
+    context,
+    body: dict,
+    endpoint: str,
+    project_id: str,
+    database_id: str,
+    push_table_id: str,
+    api_key: str,
+):
+    """Send Web Push (VAPID) alerts to subscribed clients for a device event."""
+    try:
+        from pywebpush import WebPushException, webpush
+    except ImportError as exc:
+        return _json_res(context, {"error": f"pywebpush not installed: {exc}"}, 500)
+
+    vapid_private = _get_env("VAPID_PRIVATE_KEY").strip()
+    vapid_subject = os.environ.get("VAPID_SUBJECT", "mailto:alerts@monitorx.app").strip() or "mailto:alerts@monitorx.app"
+
+    device_id = str(body.get("device_id") or "radar_1").strip()[:64] or "radar_1"
+    event_name = str(body.get("event") or "entered").strip()
+    target_count = int(body.get("target_count") or 1)
+    dist_m = float(body.get("distance_mm") or 0) / 1000.0
+    x_mm = int(body.get("x_mm") or 0)
+    y_mm = int(body.get("y_mm") or 0)
+
+    default_title = (
+        f"{target_count} people in proximity"
+        if event_name == "entered" and target_count > 1
+        else "New person in proximity"
+    )
+    default_body = (
+        f"{target_count} people in range · Closest at {dist_m:.2f} m"
+        if target_count > 1
+        else f"{dist_m:.2f} m away · X: {x_mm} mm, Y: {y_mm} mm"
+    )
+    push_payload = json.dumps(
+        {
+            "title": str(body.get("title") or default_title),
+            "body": str(body.get("body") or default_body),
+            "tag": "monitorx-presence",
+            "device_id": device_id,
+            "event": event_name,
+            "url": "./",
+        }
+    )
+
+    _ensure_push_table(endpoint, project_id, database_id, push_table_id, api_key)
+    queries = [
+        json.dumps({"method": "equal", "attribute": "device_id", "values": [device_id]}),
+        json.dumps({"method": "limit", "values": [100]}),
+    ]
+    qs = urllib.parse.urlencode([("queries[]", q) for q in queries])
+    list_url = (
+        f"{endpoint}/tablesdb/{database_id}/tables/"
+        f"{urllib.parse.quote(push_table_id, safe='')}/rows?{qs}"
+    )
+    _, data = _appwrite_request("GET", list_url, project_id, api_key)
+    rows = data.get("rows") or []
+
+    sent = 0
+    removed = 0
+    failed = 0
+
+    for row in rows:
+        raw_sub = row.get("subscription")
+        row_id = row.get("$id")
+        if not raw_sub:
+            continue
+        try:
+            sub_info = json.loads(raw_sub) if isinstance(raw_sub, str) else raw_sub
+            webpush(
+                subscription_info=sub_info,
+                data=push_payload,
+                vapid_private_key=vapid_private,
+                vapid_claims={"sub": vapid_subject},
+                ttl=60,
+            )
+            sent += 1
+        except WebPushException as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code in (404, 410) and row_id:
+                del_url = (
+                    f"{endpoint}/tablesdb/{database_id}/tables/"
+                    f"{urllib.parse.quote(push_table_id, safe='')}/rows/{urllib.parse.quote(row_id, safe='')}"
+                )
+                try:
+                    _appwrite_request("DELETE", del_url, project_id, api_key)
+                    removed += 1
+                except urllib.error.HTTPError:
+                    pass
+            else:
+                failed += 1
+                if hasattr(context, "error"):
+                    context.error(f"WebPush failed ({status_code}): {exc}")
+        except Exception as exc:
+            failed += 1
+            if hasattr(context, "error"):
+                context.error(f"WebPush error: {exc}")
+
+    return _json_res(context, {"ok": True, "sent": sent, "removed": removed, "failed": failed})
+
+
 def main(context):
     """Route authenticated ESP32 ingestion, schema sync, JSON-to-columns, and UI read requests."""
     try:
@@ -515,9 +741,24 @@ def main(context):
             )
 
         if method == "GET":
+            if path == "/push/vapid-public-key":
+                return _handle_push_vapid_public_key(context)
             if path in {"/rows", "/telemetry", "/"}:
                 return _handle_list_rows(context, req_headers, endpoint, project_id, database_id, table_id, api_key)
             return _json_res(context, {"error": f"Not found: {path}"}, 404)
+
+        push_table_id = os.environ.get("APPWRITE_PUSH_TABLE_ID", "push_subscriptions").strip() or "push_subscriptions"
+
+        if method == "POST" and path in {"/push/subscribe", "/push/unsubscribe"}:
+            try:
+                body = _parse_json_body(context.req, allow_empty=False)
+            except (ValueError, TypeError, json.JSONDecodeError):
+                return _json_res(context, {"error": "Invalid JSON"}, 400)
+            if not isinstance(body, dict):
+                return _json_res(context, {"error": "JSON body must be an object"}, 400)
+            if path == "/push/subscribe":
+                return _handle_push_subscribe(context, body, endpoint, project_id, database_id, push_table_id, api_key)
+            return _handle_push_unsubscribe(context, body, endpoint, project_id, database_id, push_table_id, api_key)
 
         device_secret = _get_env("DEVICE_SECRET")
         provided_secret = req_headers.get("x-device-secret", "")
@@ -531,7 +772,8 @@ def main(context):
             return _handle_columns_from_json(context, req_headers, endpoint, project_id, database_id, table_id, api_key)
 
         is_schema_sync = path in {"/schema/sync", "/columns/sync"}
-        if not is_schema_sync and path not in {"/", "/ingest", "/rows"}:
+        is_push_send = path == "/push/send"
+        if not is_schema_sync and not is_push_send and path not in {"/", "/ingest", "/rows"}:
             return _json_res(context, {"error": f"Not found: {path}"}, 404)
 
         try:
@@ -541,6 +783,9 @@ def main(context):
 
         if not isinstance(body, dict):
             return _json_res(context, {"error": "JSON body must be an object"}, 400)
+
+        if is_push_send:
+            return _handle_push_send(context, body, endpoint, project_id, database_id, push_table_id, api_key)
 
         if is_schema_sync:
             return _handle_schema_sync(context, body, endpoint, project_id, database_id, table_id, api_key)
