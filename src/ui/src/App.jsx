@@ -13,14 +13,25 @@ import {
   loadConfig,
   playSonarPing,
   saveConfig,
+  sendPresenceNotification,
   subscribeAppwriteRealtime
 } from "./utils/radarData";
+
+const ALERTS_STORAGE_KEY = "monitorx_alerts_enabled";
 
 export default function App({ needRefresh, onUpdateSW }) {
   const [config, setConfig] = useState(loadConfig);
   const [maxRangeMm, setMaxRangeMm] = useState(6000);
   const [demoMode, setDemoMode] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(false);
+  const [alertsEnabled, setAlertsEnabled] = useState(() => {
+    try {
+      return localStorage.getItem(ALERTS_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [alertBanner, setAlertBanner] = useState(null);
   const [rows, setRows] = useState([]);
   const [lastError, setLastError] = useState("");
   const [streamReady, setStreamReady] = useState(false);
@@ -30,6 +41,8 @@ export default function App({ needRefresh, onUpdateSW }) {
 
   const audioCtxRef = useRef(null);
   const wasDetectedRef = useRef(false);
+  const prevCountRef = useRef(0);
+  const lastNotifyAtRef = useRef(0);
   const mqttCtrlRef = useRef(null);
 
   const refreshLive = useCallback(async () => {
@@ -166,6 +179,12 @@ export default function App({ needRefresh, onUpdateSW }) {
     return () => window.removeEventListener("beforeinstallprompt", onPrompt);
   }, []);
 
+  useEffect(() => {
+    if (!alertBanner) return undefined;
+    const t = setTimeout(() => setAlertBanner(null), 4500);
+    return () => clearTimeout(t);
+  }, [alertBanner]);
+
   const latest = useMemo(() => (rows.length ? extractTargetFromRow(rows[0]) : null), [rows]);
   const lastRowTimeMs = useMemo(() => {
     if (!latest) return null;
@@ -182,11 +201,76 @@ export default function App({ needRefresh, onUpdateSW }) {
 
   useEffect(() => {
     const detectedNow = Boolean(activeTargets.length && isFresh);
+    const liveCount = detectedNow ? Math.max(activeTargets.length, latest?.targetCount || 0) : 0;
+    const topRowId = rows[0]?.$id ? String(rows[0].$id) : "";
+    const isLiveEvent = Boolean(topRowId) && !topRowId.startsWith("hist-");
+
     if (detectedNow && !wasDetectedRef.current && soundEnabled) {
       playSonarPing(audioCtxRef);
     }
+
+    if (
+      alertsEnabled &&
+      isLiveEvent &&
+      detectedNow &&
+      (prevCountRef.current === 0 || liveCount !== prevCountRef.current)
+    ) {
+      const nowMs = Date.now();
+      if (nowMs - lastNotifyAtRef.current >= 8000) {
+        lastNotifyAtRef.current = nowMs;
+        const title = liveCount === 1 ? "Person Detected" : `${liveCount} People Detected`;
+        const body = latest?.valid
+          ? `${(latest.distanceMm / 1000).toFixed(2)} m · X: ${latest.x} mm, Y: ${latest.y} mm`
+          : `${latest?.deviceId || "Radar"} detected presence`;
+        setAlertBanner({ title, body });
+        sendPresenceNotification(title, body);
+      }
+    }
+
     wasDetectedRef.current = detectedNow;
-  }, [activeTargets, isFresh, soundEnabled]);
+    prevCountRef.current = liveCount;
+  }, [activeTargets, isFresh, latest, rows, soundEnabled, alertsEnabled]);
+
+  const handleToggleAlerts = async () => {
+    if (alertsEnabled) {
+      try {
+        localStorage.setItem(ALERTS_STORAGE_KEY, "0");
+      } catch {}
+      setAlertsEnabled(false);
+      setAlertBanner(null);
+      return;
+    }
+
+    try {
+      localStorage.setItem(ALERTS_STORAGE_KEY, "1");
+    } catch {}
+    setAlertsEnabled(true);
+
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      setAlertBanner({
+        title: "In-app alerts enabled",
+        body: "On iPhone, Share -> Add to Home Screen for iOS system notifications."
+      });
+      return;
+    }
+
+    let perm = Notification.permission;
+    if (perm === "default") {
+      perm = await Notification.requestPermission();
+    }
+    if (perm === "granted") {
+      setAlertBanner({
+        title: "Alerts enabled",
+        body: "You will be notified on new presence events."
+      });
+      sendPresenceNotification("MonitorX Alerts Enabled", "Watching radar for presence events.");
+    } else {
+      setAlertBanner({
+        title: "In-app alerts enabled",
+        body: "OS notification permission is denied in browser settings."
+      });
+    }
+  };
 
   const handleInstall = async () => {
     if (!deferredPrompt) return;
@@ -266,6 +350,13 @@ export default function App({ needRefresh, onUpdateSW }) {
           >
             {soundEnabled ? "Sound: On" : "Sound: Off"}
           </button>
+          <button
+            type="button"
+            className={`btn btn-ghost ${alertsEnabled ? "active" : ""}`}
+            onClick={handleToggleAlerts}
+          >
+            {alertsEnabled ? "Alerts: On" : "Alerts: Off"}
+          </button>
           {deferredPrompt && (
             <button type="button" className="btn btn-accent" onClick={handleInstall}>
               Install App
@@ -282,6 +373,22 @@ export default function App({ needRefresh, onUpdateSW }) {
           <span>A new version of MonitorX Radar is ready.</span>
           <button type="button" className="btn btn-sm btn-accent" onClick={onUpdateSW}>
             Reload &amp; Update
+          </button>
+        </div>
+      )}
+
+      {alertBanner && (
+        <div className="sw-banner alert-toast" role="status">
+          <div>
+            <strong>{alertBanner.title}</strong>
+            <div className="muted">{alertBanner.body}</div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => setAlertBanner(null)}
+          >
+            Dismiss
           </button>
         </div>
       )}

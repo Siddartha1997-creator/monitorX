@@ -431,6 +431,35 @@ export function formatAge(ms) {
   return `${Math.floor(min / 60)}h ${min % 60}m ago`;
 }
 
+export async function sendPresenceNotification(title, body) {
+  if (typeof window === "undefined" || !("Notification" in window)) {
+    return false;
+  }
+  if (Notification.permission !== "granted") {
+    return false;
+  }
+  const options = {
+    body,
+    icon: "./icon-192.png",
+    badge: "./icon-192.png",
+    tag: "monitorx-presence",
+    renotify: true
+  };
+  try {
+    if ("serviceWorker" in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg?.showNotification) {
+        await reg.showNotification(title, options);
+        return true;
+      }
+    }
+    new Notification(title, options);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function playSonarPing(audioCtxRef) {
   try {
     audioCtxRef.current =
