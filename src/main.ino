@@ -28,6 +28,7 @@ uint8_t radarBuf[30];
 constexpr char TOPIC_CMD[] = "monitorx/" DEVICE_ID "/cmd";
 constexpr char TOPIC_TELEMETRY[] = "monitorx/" DEVICE_ID "/telemetry";
 constexpr char TOPIC_HISTORY[] = "monitorx/" DEVICE_ID "/history";
+constexpr char TOPIC_EVENT[] = "monitorx/" DEVICE_ID "/event";
 
 // Pin configuration (Classic ESP32: RX2 = GPIO 16, TX2 = GPIO 17)
 constexpr int RADAR_RX_PIN = 16;
@@ -49,6 +50,7 @@ constexpr unsigned long FLASH_FLUSH_MS = 60000;
 constexpr unsigned long SUMMARY_INTERVAL_MS = 60000;
 constexpr float ANGLE_CHANGE_THRESHOLD_DEG = 15.0f;
 constexpr int COUNT_DEBOUNCE_READS = 2;
+constexpr unsigned long EVENT_NOTIFY_COOLDOWN_MS = 8000;
 
 // 24h local log settings on LittleFS
 constexpr char LOG_FILE_PATH[] = "/radar_24h.jsonl";
@@ -103,6 +105,7 @@ unsigned long lastLivePublish = 0;
 unsigned long lastFlashFlush = 0;
 unsigned long lastSummaryLog = 0;
 unsigned long lastNoTargetPrint = 0;
+unsigned long lastEventNotifyMs = 0;
 
 // LD2450 sign-magnitude 16-bit value: top bit set = positive, cleared = negative
 static int16_t sval(uint8_t lo, uint8_t hi) {
@@ -363,6 +366,39 @@ void publishLiveTelemetry(bool valid, int targetCount) {
     }
 }
 
+void publishPresenceEvent(const char *eventType, int targetCount, const TargetSample *primary) {
+    if (!mqttClient.connected()) {
+        return;
+    }
+    int x = primary ? primary->xMm : 0;
+    int y = primary ? primary->yMm : 0;
+    uint16_t dist = primary ? primary->distMm : 0;
+    float angle = primary ? primary->angleDeg : 0.0f;
+    int speed = primary ? primary->speedCms : 0;
+
+    char payload[256];
+    int len = snprintf(
+        payload,
+        sizeof(payload),
+        "{\"device_id\":\"%s\",\"event\":\"%s\",\"ts\":%lu,\"uptime_ms\":%lu,"
+        "\"target_count\":%d,\"x_mm\":%d,\"y_mm\":%d,\"distance_mm\":%u,\"angle_deg\":%.1f,\"speed_cms\":%d}",
+        DEVICE_ID,
+        eventType,
+        currentEpochSec(),
+        millis(),
+        targetCount,
+        x,
+        y,
+        dist,
+        angle,
+        speed
+    );
+    if (len > 0 && static_cast<size_t>(len) < sizeof(payload)) {
+        mqttClient.publish(TOPIC_EVENT, payload);
+        Serial.printf("[Event] %s (count=%d, dist=%u mm)\n", eventType, targetCount, dist);
+    }
+}
+
 void onMqttMessage(char *topic, byte *payload, unsigned int length) {
     if (strcmp(topic, TOPIC_CMD) != 0) {
         return;
@@ -527,8 +563,9 @@ void loop() {
             pendingCount = validCount;
             pendingCountStreak = 1;
         }
+        bool entered = !hasLoggedState || !lastLoggedValid;
         bool countStableChanged = (validCount != lastLoggedCount) && (pendingCountStreak >= COUNT_DEBOUNCE_READS);
-        bool notableChange = !hasLoggedState || !lastLoggedValid || countStableChanged;
+        bool notableChange = entered || countStableChanged;
         if (!notableChange) {
             for (int idx = 0; idx < validCount; idx++) {
                 if (fabsf(validTargets[idx].angleDeg - lastLoggedAngles[idx]) >= ANGLE_CHANGE_THRESHOLD_DEG) {
@@ -541,6 +578,11 @@ void loop() {
 
         if (notableChange || summaryDue) {
             const TargetSample &p = validTargets[0];
+            if ((entered || countStableChanged) &&
+                (lastEventNotifyMs == 0 || (now - lastEventNotifyMs >= EVENT_NOTIFY_COOLDOWN_MS))) {
+                lastEventNotifyMs = now;
+                publishPresenceEvent(entered ? "entered" : "count_changed", validCount, &p);
+            }
             queueLocalLog(HistoryEntry{currentEpochSec(), now, true, validCount, p.xMm, p.yMm, p.distMm, p.angleDeg});
             hasLoggedState = true;
             lastLoggedValid = true;
@@ -562,6 +604,7 @@ void loop() {
             Serial.println("Searching... No valid targets in range.");
         }
         if (lastLoggedValid && (now - noTargetSinceMs >= MISSING_CONFIRM_MS)) {
+            publishPresenceEvent("cleared", 0, nullptr);
             queueLocalLog(HistoryEntry{currentEpochSec(), now, false, 0, 0, 0, 0, 0.0f});
             hasLoggedState = true;
             lastLoggedValid = false;

@@ -324,7 +324,7 @@ export function normalizeHistoryEntries(entries, deviceId) {
   });
 }
 
-export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onStatus, onError }) {
+export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onStatus, onError }) {
   if (!cfg.mqttUrl?.trim() || !cfg.mqttUser?.trim() || !cfg.mqttPass) {
     onError?.(
       new Error("Enter MQTT username, password & broker URL in Settings")
@@ -336,6 +336,7 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onStatus, onE
   const topicCmd = `monitorx/${deviceId}/cmd`;
   const topicTelemetry = `monitorx/${deviceId}/telemetry`;
   const topicHistory = `monitorx/${deviceId}/history`;
+  const topicEvent = `monitorx/${deviceId}/event`;
 
   let wsUrl = cfg.mqttUrl.trim();
   if (!wsUrl.startsWith("wss://") && !wsUrl.startsWith("ws://")) {
@@ -358,7 +359,7 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onStatus, onE
 
   client.on("connect", () => {
     onStatus?.(true);
-    client.subscribe([topicTelemetry, topicHistory], (err) => {
+    client.subscribe([topicTelemetry, topicHistory, topicEvent], (err) => {
       if (err) {
         onError?.(err);
         return;
@@ -381,6 +382,8 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onStatus, onE
         });
       } else if (topic === topicHistory && Array.isArray(parsed.entries)) {
         onHistory?.(normalizeHistoryEntries(parsed.entries, parsed.device_id || deviceId));
+      } else if (topic === topicEvent) {
+        onEvent?.(parsed);
       }
     } catch {
       // Ignore malformed JSON frames

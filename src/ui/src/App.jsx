@@ -43,7 +43,12 @@ export default function App({ needRefresh, onUpdateSW }) {
   const wasDetectedRef = useRef(false);
   const prevCountRef = useRef(0);
   const lastNotifyAtRef = useRef(0);
+  const soundEnabledRef = useRef(soundEnabled);
+  const alertsEnabledRef = useRef(alertsEnabled);
   const mqttCtrlRef = useRef(null);
+
+  soundEnabledRef.current = soundEnabled;
+  alertsEnabledRef.current = alertsEnabled;
 
   const refreshLive = useCallback(async () => {
     if (demoMode) {
@@ -91,6 +96,20 @@ export default function App({ needRefresh, onUpdateSW }) {
               const merged = [...prev, ...historyRows.filter((h) => !seen.has(h.$id))];
               return merged.slice(0, 60);
             });
+          }
+        },
+        onEvent: (evt) => {
+          if (evt?.event !== "entered" && evt?.event !== "count_changed") return;
+          if (soundEnabledRef.current) {
+            playSonarPing(audioCtxRef);
+          }
+          if (alertsEnabledRef.current) {
+            const count = Number(evt.target_count || 1);
+            const title = count === 1 ? "Person Detected" : `${count} People Detected`;
+            const distM = ((Number(evt.distance_mm) || 0) / 1000).toFixed(2);
+            const body = `${distM} m · X: ${evt.x_mm ?? 0} mm, Y: ${evt.y_mm ?? 0} mm`;
+            setAlertBanner({ title, body });
+            sendPresenceNotification(title, body);
           }
         },
         onError: (err) => {
@@ -200,6 +219,9 @@ export default function App({ needRefresh, onUpdateSW }) {
   const trailPoints = useMemo(() => buildTrailFromRows(rows), [rows]);
 
   useEffect(() => {
+    if (config.mode === "mqtt" && !demoMode) {
+      return;
+    }
     const detectedNow = Boolean(activeTargets.length && isFresh);
     const liveCount = detectedNow ? Math.max(activeTargets.length, latest?.targetCount || 0) : 0;
     const topRowId = rows[0]?.$id ? String(rows[0].$id) : "";
@@ -229,7 +251,7 @@ export default function App({ needRefresh, onUpdateSW }) {
 
     wasDetectedRef.current = detectedNow;
     prevCountRef.current = liveCount;
-  }, [activeTargets, isFresh, latest, rows, soundEnabled, alertsEnabled]);
+  }, [activeTargets, isFresh, latest, rows, soundEnabled, alertsEnabled, config.mode, demoMode]);
 
   const handleToggleAlerts = async () => {
     if (alertsEnabled) {
