@@ -29,7 +29,8 @@ body {
 .app-shell {
   max-width: 1280px;
   margin: 0 auto;
-  padding: 16px;
+  padding: max(14px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -255,14 +256,19 @@ body {
 .radar-overlay {
   position: absolute;
   left: 12px;
+  right: 12px;
   bottom: 12px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: rgba(5, 11, 14, 0.82);
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(5, 11, 14, 0.88);
   border: 1px solid rgba(251, 113, 133, 0.45);
   color: #fecdd3;
   font-size: 0.78rem;
-  max-width: calc(100% - 24px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .legend {
@@ -393,8 +399,9 @@ body {
   inset: 0;
   background: rgba(0, 0, 0, 0.72);
   backdrop-filter: blur(4px);
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   padding: 16px;
   z-index: 50;
 }
@@ -403,12 +410,110 @@ body {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 18px;
   width: 100%;
   max-width: 480px;
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.modal-header {
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.modal-subtitle {
+  margin: 2px 0 0;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.modal-body {
+  padding: 14px 18px;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.default-creds {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.password-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.password-wrap input {
+  flex: 1;
+  min-width: 0;
+}
+
+.password-toggle {
+  flex-shrink: 0;
+  min-width: 60px;
+}
+
+.advanced-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  font-size: 0.83rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.advanced-toggle:hover {
+  border-color: rgba(24, 224, 141, 0.45);
+}
+
+.advanced-meta {
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.advanced-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.advanced-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.btn-danger {
+  background: rgba(251, 113, 133, 0.12);
+  border-color: rgba(251, 113, 133, 0.35);
+  color: #fda4af;
+}
+
+.btn-danger:hover {
+  border-color: rgba(251, 113, 133, 0.7);
 }
 
 .field {
@@ -425,12 +530,12 @@ body {
 .field input,
 .field select {
   width: 100%;
-  padding: 9px 11px;
+  padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, 0.14);
   background: #060e12;
   color: var(--text);
-  font-size: 0.86rem;
+  font-size: 0.9rem;
 }
 
 .field-row {
@@ -443,7 +548,60 @@ body {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
-  margin-top: 4px;
+  padding: 12px 18px max(14px, env(safe-area-inset-bottom));
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+
+@media (max-width: 600px) {
+  .app-shell {
+    padding: max(10px, env(safe-area-inset-top)) 10px max(14px, env(safe-area-inset-bottom));
+    gap: 12px;
+  }
+
+  .topbar {
+    padding: 12px;
+  }
+
+  .actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .modal-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .modal-card {
+    max-width: 100%;
+    max-height: 90dvh;
+    border-radius: 18px 18px 0 0;
+    border-bottom: none;
+  }
+
+  .field input,
+  .field select,
+  .btn,
+  .advanced-toggle {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .btn-sm {
+    min-height: 36px;
+    font-size: 0.82rem;
+  }
+
+  .field-row {
+    grid-template-columns: 1fr;
+  }
+
+  .modal-actions {
+    display: grid;
+    grid-template-columns: 1fr 1.4fr;
+  }
 }
 
 .sw-banner {

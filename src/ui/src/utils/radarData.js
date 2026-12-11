@@ -4,8 +4,8 @@ import mqtt from "mqtt";
 export const DEFAULTS = {
   mode: "mqtt",
   mqttUrl: "wss://ed4fcc3b30ba434bbe2b0f5651a9641d.s1.eu.hivemq.cloud:8884/mqtt",
-  mqttUser: "",
-  mqttPass: "",
+  mqttUser: "sid97",
+  mqttPass: "$November@2025$",
   mqttDeviceId: "radar_1",
   functionUrl: "https://monitorx.sgp.appwrite.run/rows",
   readSecret: "",
@@ -31,6 +31,11 @@ export function loadConfig() {
 
 export function saveConfig(cfg) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+}
+
+export function clearConfig() {
+  localStorage.removeItem(STORAGE_KEY);
+  return { ...DEFAULTS };
 }
 
 export function parseFrames(rawFrames) {

@@ -3,6 +3,7 @@ import RadarCanvas from "./components/RadarCanvas";
 import SettingsModal from "./components/SettingsModal";
 import {
   buildTrailFromRows,
+  clearConfig,
   connectHiveMqStream,
   extractTargetFromRow,
   extractTargetsFromRow,
@@ -314,7 +315,18 @@ export default function App({ needRefresh, onUpdateSW }) {
               trailPoints={trailPoints}
               maxRangeMm={maxRangeMm}
             />
-            {lastError && <div className="radar-overlay">Connection issue: {lastError}</div>}
+            {lastError && (
+              <div className="radar-overlay">
+                <span>Connection issue: {lastError}</span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-accent"
+                  onClick={() => setSettingsOpen(true)}
+                >
+                  Settings
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="legend">
@@ -425,6 +437,12 @@ export default function App({ needRefresh, onUpdateSW }) {
         onSave={(nextCfg) => {
           saveConfig(nextCfg);
           setConfig(nextCfg);
+        }}
+        onClear={() => {
+          const nextCfg = clearConfig();
+          setConfig(nextCfg);
+          setRows([]);
+          return nextCfg;
         }}
       />
     </div>
