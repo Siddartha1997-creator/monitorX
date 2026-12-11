@@ -3,16 +3,16 @@ import mqtt from "mqtt";
 
 export const DEFAULTS = {
   mode: "mqtt",
-  mqttUrl: "",
+  mqttUrl: "wss://ed4fcc3b30ba434bbe2b0f5651a9641d.s1.eu.hivemq.cloud:8884/mqtt",
   mqttUser: "",
   mqttPass: "",
   mqttDeviceId: "radar_1",
-  functionUrl: "",
+  functionUrl: "https://monitorx.sgp.appwrite.run/rows",
   readSecret: "",
-  appwriteEndpoint: "",
-  projectId: "",
-  databaseId: "",
-  tableId: "",
+  appwriteEndpoint: "https://sgp.cloud.appwrite.io/v1",
+  projectId: "6b14ff3e0017609d4a02",
+  databaseId: "6b1501790037f8095c02",
+  tableId: "6b1501dd001a9ac98983",
   deviceId: "",
   pollMs: 5000,
   staleSec: 75
