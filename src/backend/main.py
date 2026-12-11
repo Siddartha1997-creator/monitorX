@@ -506,6 +506,10 @@ def _ensure_push_table(endpoint: str, project_id: str, database_id: str, push_ta
     try:
         _appwrite_request("GET", table_url, project_id, api_key)
     except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            # API key only has rows.* scopes; assume push_subscriptions was created manually.
+            _PUSH_TABLE_READY = True
+            return
         if exc.code != 404:
             raise
         tables_url = f"{endpoint}/tablesdb/{database_id}/tables"
@@ -527,6 +531,9 @@ def _ensure_push_table(endpoint: str, project_id: str, database_id: str, push_ta
         ("push", {"key": "subscription", "type": "text", "required": False}),
     ]
     res, status = _provision_columns(None, push_cols, endpoint, project_id, database_id, push_table_id, api_key)
+    if status in (401, 403):
+        _PUSH_TABLE_READY = True
+        return
     if status >= 400 and res.get("failed"):
         raise RuntimeError(f"Failed to provision push table columns: {res['failed']}")
     _PUSH_TABLE_READY = True
