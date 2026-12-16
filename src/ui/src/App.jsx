@@ -41,6 +41,7 @@ export default function App({ needRefresh, onUpdateSW }) {
   const [unreadPhotos, setUnreadPhotos] = useState(0);
   const [liveFrame, setLiveFrame] = useState(null);
   const [liveFps, setLiveFps] = useState(0);
+  const [livePaused, setLivePaused] = useState(false);
   const [maxRangeMm, setMaxRangeMm] = useState(6000);
   const [demoMode, setDemoMode] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(false);
@@ -77,6 +78,11 @@ export default function App({ needRefresh, onUpdateSW }) {
   const openPhotosTab = useCallback(() => {
     setActiveTab("photos");
     setUnreadPhotos(0);
+  }, []);
+
+  const openLiveTab = useCallback(() => {
+    setLivePaused(false);
+    setActiveTab("live");
   }, []);
 
   const refreshLive = useCallback(async () => {
@@ -268,7 +274,7 @@ export default function App({ needRefresh, onUpdateSW }) {
     if (demoMode || config.mode !== "mqtt" || !streamReady) {
       return undefined;
     }
-    const enableLive = activeTab === "live";
+    const enableLive = activeTab === "live" && !livePaused;
     mqttCtrlRef.current?.setCamLive?.(enableLive);
     if (!enableLive) {
       liveFrameTimestampsRef.current = [];
@@ -279,7 +285,7 @@ export default function App({ needRefresh, onUpdateSW }) {
         mqttCtrlRef.current?.setCamLive?.(false);
       }
     };
-  }, [activeTab, demoMode, config.mode, streamReady]);
+  }, [activeTab, livePaused, demoMode, config.mode, streamReady]);
 
   useEffect(() => {
     const onWindowTab = (event) => {
@@ -585,11 +591,17 @@ export default function App({ needRefresh, onUpdateSW }) {
         <button
           type="button"
           className={`tab-btn ${activeTab === "live" ? "active" : ""}`}
-          onClick={() => setActiveTab("live")}
+          onClick={openLiveTab}
         >
           <span>Live</span>
-          <span className={`tab-badge ${activeTab === "live" && liveFrame ? "unread" : ""}`}>
-            {activeTab === "live" ? (liveFrame ? `${liveFps} fps` : "ON") : "CAM"}
+          <span className={`tab-badge ${activeTab === "live" && !livePaused && liveFrame ? "unread" : ""}`}>
+            {activeTab === "live"
+              ? livePaused
+                ? "PAUSED"
+                : liveFrame
+                  ? `${liveFps} fps`
+                  : "ON"
+              : "CAM"}
           </span>
         </button>
       </nav>
@@ -605,6 +617,16 @@ export default function App({ needRefresh, onUpdateSW }) {
                 </span>
               </div>
               <div className="photo-actions">
+                {config.mode === "mqtt" && !demoMode && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${livePaused ? "btn-accent" : "btn-ghost"}`}
+                    disabled={!streamReady}
+                    onClick={() => setLivePaused((prev) => !prev)}
+                  >
+                    {livePaused ? "Start Live" : "Stop Stream"}
+                  </button>
+                )}
                 {liveFrame && (
                   <button
                     type="button"
@@ -631,6 +653,14 @@ export default function App({ needRefresh, onUpdateSW }) {
                 <p>Live camera requires HiveMQ On-Demand MQTT mode.</p>
                 <span className="muted">
                   Switch out of Demo mode and select MQTT mode in Settings to stream.
+                </span>
+              </div>
+            ) : livePaused ? (
+              <div className="photo-empty">
+                <p>Live stream paused.</p>
+                <span className="muted">
+                  Sent stop command to ESP32-S3-CAM (`monitorx/radar_1/cmd`). Tap Start Live to
+                  resume on-demand streaming.
                 </span>
               </div>
             ) : !liveFrame ? (
@@ -676,14 +706,24 @@ export default function App({ needRefresh, onUpdateSW }) {
               </div>
               <div className="photo-actions">
                 {config.mode === "mqtt" && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-accent"
-                    disabled={!streamReady}
-                    onClick={() => mqttCtrlRef.current?.snapPhoto?.()}
-                  >
-                    Snap Now
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={!streamReady}
+                      onClick={openLiveTab}
+                    >
+                      Live Feed
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-accent"
+                      disabled={!streamReady}
+                      onClick={() => mqttCtrlRef.current?.snapPhoto?.()}
+                    >
+                      Snap Now
+                    </button>
+                  </>
                 )}
                 {photos.length > 0 && (
                   <button
