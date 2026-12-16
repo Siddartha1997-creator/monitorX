@@ -3,7 +3,6 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <esp_camera.h>
-#include <img_converters.h>
 #include <mbedtls/base64.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,13 +40,12 @@ constexpr unsigned long CAPTURE_COOLDOWN_MS = 8000;
 constexpr unsigned long CAM_STREAM_LEASE_MS = 25000;
 constexpr unsigned long LIVE_CAM_INTERVAL_MS = 500; // ~2 FPS while Live tab is open
 constexpr unsigned long STATUS_LOG_MS = 5000;
-constexpr size_t MQTT_PACKET_BUF_BYTES = 49152; // Supports ~34 KB JPEG base64 payload
+constexpr uint16_t MQTT_PACKET_BUF_BYTES = 65535; // Max PubSubClient uint16_t buffer (~48.8 KB JPEG base64)
 
 WiFiClientSecure tlsClient;
 PubSubClient mqttClient(tlsClient);
 
 bool cameraReady = false;
-bool hardwareJpeg = true;
 int lastKnownCount = 0;
 
 struct CaptureRequest {
@@ -68,14 +66,14 @@ unsigned long lastWifiAttempt = 0;
 unsigned long lastMqttAttempt = 0;
 unsigned long lastStatusLogMs = 0;
 unsigned long photosSent = 0;
-framesize_t activeFrameSize = FRAMESIZE_CIF;
+framesize_t activeFrameSize = FRAMESIZE_VGA;
 
 bool isCamStreamActive(unsigned long now) {
     return camStreamActiveUntilMs != 0 && static_cast<long>(camStreamActiveUntilMs - now) > 0;
 }
 
 void ensureFrameSize(framesize_t targetSize) {
-    if (!cameraReady || !hardwareJpeg || activeFrameSize == targetSize) {
+    if (!cameraReady || activeFrameSize == targetSize) {
         return;
     }
     sensor_t *s = esp_camera_sensor_get();
@@ -128,7 +126,7 @@ static bool extractJsonString(const char *json, const char *key, char *outBuf, s
 }
 
 bool initCamera() {
-    camera_config_t config{};
+    camera_config_t config;
     config.ledc_channel = LEDC_CHANNEL_0;
     config.ledc_timer = LEDC_TIMER_0;
     config.pin_d0 = CAM_PIN_Y2;
@@ -147,54 +145,29 @@ bool initCamera() {
     config.pin_sccb_scl = CAM_PIN_SIOC;
     config.pin_pwdn = CAM_PIN_PWDN;
     config.pin_reset = CAM_PIN_RESET;
-    config.xclk_freq_hz = 20000000;
+    config.xclk_freq_hz = 10000000;
     config.pixel_format = PIXFORMAT_JPEG;
-
-    if (psramFound()) {
-        activeFrameSize = FRAMESIZE_VGA; // 640x480
-        config.frame_size = activeFrameSize;
-        config.jpeg_quality = 14;
-        config.fb_count = 2;
-        config.fb_location = CAMERA_FB_IN_PSRAM;
-        config.grab_mode = CAMERA_GRAB_LATEST;
-    } else {
-        activeFrameSize = FRAMESIZE_CIF; // 400x296 (fits safely in internal DRAM)
-        config.frame_size = activeFrameSize;
-        config.jpeg_quality = 15;
-        config.fb_count = 1;
-        config.fb_location = CAMERA_FB_IN_DRAM;
-        config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
-    }
+    activeFrameSize = FRAMESIZE_VGA;
+    config.frame_size = activeFrameSize;
+    config.jpeg_quality = 10;
+    config.fb_count = 2;
+    config.grab_mode = CAMERA_GRAB_LATEST;
+    config.fb_location = CAMERA_FB_IN_PSRAM;
 
     esp_err_t err = esp_camera_init(&config);
     if (err != ESP_OK) {
-        Serial.printf("[Camera] Hardware JPEG init failed (0x%x); retrying RGB565 + software JPEG...\n", err);
-        hardwareJpeg = false;
-        config.pixel_format = PIXFORMAT_RGB565;
-        activeFrameSize = psramFound() ? FRAMESIZE_QVGA : FRAMESIZE_HQVGA; // 320x240 or 240x176
-        config.frame_size = activeFrameSize;
-        config.fb_count = 1;
-        config.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
-        config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
-        err = esp_camera_init(&config);
-        if (err != ESP_OK) {
-            Serial.printf("[Camera] Init failed: 0x%x\n", err);
-            return false;
-        }
-    } else {
-        hardwareJpeg = true;
+        Serial.printf("[Camera] Init failed: 0x%x (PSRAM=%s, size=%u)\n",
+                      err,
+                      psramFound() ? "YES" : "NO",
+                      static_cast<unsigned>(ESP.getPsramSize()));
+        return false;
     }
 
     sensor_t *s = esp_camera_sensor_get();
     if (s) {
-        if (s->id.PID == OV3660_PID) {
-            s->set_vflip(s, 1);
-            s->set_brightness(s, 1);
-        }
-        Serial.printf("[Camera] Sensor PID=0x%04X (%s, %s)\n",
+        Serial.printf("[Camera] Sensor PID=0x%04X ready (10MHz XCLK, PSRAM=%u bytes)\n",
                       s->id.PID,
-                      hardwareJpeg ? "HW JPEG" : "RGB565->SW JPEG",
-                      psramFound() ? "PSRAM" : "DRAM");
+                      static_cast<unsigned>(ESP.getPsramSize()));
     }
     return true;
 }
@@ -233,47 +206,21 @@ void captureAndPublishToTopic(
 
     const uint8_t *jpgData = fb->buf;
     size_t jpgLen = fb->len;
-    uint8_t *swJpgBuf = nullptr;
     uint16_t frameW = fb->width;
     uint16_t frameH = fb->height;
-
-    if (fb->format != PIXFORMAT_JPEG) {
-        if (!frame2jpg(fb, 75, &swJpgBuf, &jpgLen) || !swJpgBuf || jpgLen == 0) {
-            Serial.println("[Camera] Software JPEG conversion failed");
-            if (swJpgBuf) {
-                free(swJpgBuf);
-            }
-            esp_camera_fb_return(fb);
-            return;
-        }
-        jpgData = swJpgBuf;
-        // Return camera framebuffer early to free DRAM before MQTT payload allocation
-        esp_camera_fb_return(fb);
-        fb = nullptr;
-    }
 
     size_t b64MaxLen = ((jpgLen + 2) / 3) * 4 + 4;
     size_t payloadMaxLen = b64MaxLen + 320;
     if (payloadMaxLen >= MQTT_PACKET_BUF_BYTES) {
         Serial.printf("[Camera] Frame too large (%u bytes JPEG) for MQTT buffer\n", static_cast<unsigned>(jpgLen));
-        if (swJpgBuf) {
-            free(swJpgBuf);
-        }
-        if (fb) {
-            esp_camera_fb_return(fb);
-        }
+        esp_camera_fb_return(fb);
         return;
     }
 
     char *payloadBuf = static_cast<char *>(malloc(payloadMaxLen));
     if (!payloadBuf) {
         Serial.println("[Camera] Out of memory allocating payload buffer");
-        if (swJpgBuf) {
-            free(swJpgBuf);
-        }
-        if (fb) {
-            esp_camera_fb_return(fb);
-        }
+        esp_camera_fb_return(fb);
         return;
     }
 
@@ -298,12 +245,7 @@ void captureAndPublishToTopic(
 
     if (hdrLen <= 0 || static_cast<size_t>(hdrLen) >= payloadMaxLen) {
         free(payloadBuf);
-        if (swJpgBuf) {
-            free(swJpgBuf);
-        }
-        if (fb) {
-            esp_camera_fb_return(fb);
-        }
+        esp_camera_fb_return(fb);
         return;
     }
 
@@ -316,12 +258,7 @@ void captureAndPublishToTopic(
         jpgLen
     );
 
-    if (swJpgBuf) {
-        free(swJpgBuf);
-    }
-    if (fb) {
-        esp_camera_fb_return(fb);
-    }
+    esp_camera_fb_return(fb);
 
     if (rc != 0) {
         Serial.printf("[Camera] Base64 encode failed: %d\n", rc);
@@ -469,6 +406,7 @@ void setup() {
 
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
+    WiFi.setSleep(false);
     Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
     unsigned long start = millis();
     while (WiFi.status() != WL_CONNECTED && (millis() - start < 8000)) {
@@ -497,7 +435,7 @@ void loop() {
         CaptureRequest req = pendingCapture;
         pendingCapture.pending = false;
         lastCaptureMs = now;
-        ensureFrameSize(psramFound() ? FRAMESIZE_VGA : FRAMESIZE_CIF);
+        ensureFrameSize(FRAMESIZE_VGA);
         captureAndPublishToTopic(TOPIC_PHOTO, true, true, req);
     } else if (isCamStreamActive(now) && mqttClient.connected() &&
                (lastLiveCamMs == 0 || (now - lastLiveCamMs >= LIVE_CAM_INTERVAL_MS))) {
