@@ -302,20 +302,20 @@ void ensureWifiAndMqtt(unsigned long now) {
 
 void setup() {
     Serial.begin(115200);
-    delay(200);
+    delay(1200); // Wait for ESP32-S3 USB CDC Serial Monitor to attach
 
-    // Boot connection check: center -> -20 deg -> +20 deg -> center, then detach
+    // Boot connection check: center -> -30 deg -> +30 deg -> center, then detach
     ESP32PWM::allocateTimer(0);
     attachServoIfNeeded();
-    Serial.println("[Servo] Boot self-test...");
+    Serial.printf("[Servo] Boot self-test on GPIO %d (attached=%s)...\n", SERVO_PIN, camServo.attached() ? "yes" : "no");
     camServo.write(SERVO_CENTER_DEG);
-    delay(250);
-    camServo.write(constrain(SERVO_CENTER_DEG - 20, SERVO_MIN_DEG, SERVO_MAX_DEG));
-    delay(280);
-    camServo.write(constrain(SERVO_CENTER_DEG + 20, SERVO_MIN_DEG, SERVO_MAX_DEG));
-    delay(320);
+    delay(450);
+    camServo.write(constrain(SERVO_CENTER_DEG - 30, SERVO_MIN_DEG, SERVO_MAX_DEG));
+    delay(450);
+    camServo.write(constrain(SERVO_CENTER_DEG + 30, SERVO_MIN_DEG, SERVO_MAX_DEG));
+    delay(550);
     camServo.write(SERVO_CENTER_DEG);
-    delay(280);
+    delay(450);
     camServo.detach();
     servoAttached = false;
     Serial.println("[Servo] Boot self-test complete (centered at 90 deg)");
