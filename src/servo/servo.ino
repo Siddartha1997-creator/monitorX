@@ -3,6 +3,7 @@
 #include <PubSubClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <WiFiUdp.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,9 +14,10 @@
 
 constexpr char TOPIC_EVENT[] = "monitorx/" RADAR_DEVICE_ID "/event";
 constexpr char TOPIC_TELEMETRY[] = "monitorx/" RADAR_DEVICE_ID "/telemetry";
+constexpr uint16_t LOCAL_TRACK_PORT = 4210;
 
-// Set true if you also want the servo to follow live telemetry while UI stream is active.
-// Leave false to turn only on confirmed arrival / headcount events ("entered" / "count_changed").
+// Set true if you also want remote MQTT telemetry fallback when on a different network.
+// Local LAN UDP (port 4210) continuously tracks 24/7 even with 0 UI viewers and 0 MQTT cost.
 constexpr bool FOLLOW_LIVE_TELEMETRY = false;
 
 // Servo hardware configuration (GPIO 21 is safe on most ESP32-S3-CAM boards; avoid camera & strapping pins)
@@ -52,7 +54,9 @@ struct SubjectLocation {
 
 WiFiClientSecure tlsClient;
 PubSubClient mqttClient(tlsClient);
+WiFiUDP localUdp;
 Servo camServo;
+bool udpListening = false;
 
 SubjectLocation latestLocation{};
 bool servoAttached = false;
@@ -159,28 +163,17 @@ void updateServoMotion(unsigned long now) {
     }
 }
 
-void onMqttMessage(char *topic, byte *payload, unsigned int length) {
-    char msg[1280];
-    size_t copyLen = min<size_t>(length, sizeof(msg) - 1);
-    memcpy(msg, payload, copyLen);
-    msg[copyLen] = '\0';
-
-    bool isEventTopic = (strcmp(topic, TOPIC_EVENT) == 0);
-    bool isTelemetryTopic = (strcmp(topic, TOPIC_TELEMETRY) == 0);
-    if (!isEventTopic && !(FOLLOW_LIVE_TELEMETRY && isTelemetryTopic)) {
-        return;
-    }
-
+void handleLocationJson(const char *msg, const char *source, bool checkTelemetryCount) {
     char eventName[24] = "telemetry";
-    if (isEventTopic) {
-        extractJsonString(msg, "event", eventName, sizeof(eventName));
-    }
+    extractJsonString(msg, "event", eventName, sizeof(eventName));
 
     if (strcmp(eventName, "cleared") == 0) {
+        if (latestLocation.valid) {
+            Serial.printf("[Location:%s] Room cleared -> center timer armed\n", source);
+        }
         latestLocation.valid = false;
         clearedAtMs = millis();
         returnToCenterPending = (RETURN_CENTER_AFTER_CLEAR_MS > 0);
-        Serial.println("[Location] Room cleared -> center timer armed");
         return;
     }
 
@@ -189,7 +182,7 @@ void onMqttMessage(char *topic, byte *payload, unsigned int length) {
     bool hasY = extractJsonNumber(msg, "y_mm", &yVal);
     bool hasCount = extractJsonNumber(msg, "target_count", &countVal);
 
-    if (isTelemetryTopic && (!hasCount || countVal <= 0)) {
+    if (checkTelemetryCount && (!hasCount || countVal <= 0)) {
         return;
     }
     if (!hasX || !hasY || yVal <= 0) {
@@ -220,7 +213,8 @@ void onMqttMessage(char *topic, byte *payload, unsigned int length) {
 
     int nextServoDeg = radarAngleToServoDeg(latestLocation.angleDeg);
     Serial.printf(
-        "[Location] event=%s count=%d | X=%d mm Y=%d mm Dist=%u mm Angle=%.1f deg Speed=%d cm/s -> Servo=%d deg\n",
+        "[Location:%s] event=%s count=%d | X=%d mm Y=%d mm Dist=%u mm Angle=%.1f deg Speed=%d cm/s -> Servo=%d deg\n",
+        source,
         latestLocation.event,
         latestLocation.targetCount,
         latestLocation.xMm,
@@ -234,14 +228,55 @@ void onMqttMessage(char *topic, byte *payload, unsigned int length) {
     commandServoAngle(nextServoDeg, latestLocation.event);
 }
 
+void onMqttMessage(char *topic, byte *payload, unsigned int length) {
+    char msg[1280];
+    size_t copyLen = min<size_t>(length, sizeof(msg) - 1);
+    memcpy(msg, payload, copyLen);
+    msg[copyLen] = '\0';
+
+    bool isEventTopic = (strcmp(topic, TOPIC_EVENT) == 0);
+    bool isTelemetryTopic = (strcmp(topic, TOPIC_TELEMETRY) == 0);
+    if (!isEventTopic && !(FOLLOW_LIVE_TELEMETRY && isTelemetryTopic)) {
+        return;
+    }
+
+    handleLocationJson(msg, "mqtt", isTelemetryTopic);
+}
+
+void readLocalUdp() {
+    if (!udpListening) {
+        return;
+    }
+    int packetSize = localUdp.parsePacket();
+    while (packetSize > 0) {
+        char msg[256];
+        int len = localUdp.read(msg, sizeof(msg) - 1);
+        if (len > 0) {
+            msg[len] = '\0';
+            if (strstr(msg, "\"" RADAR_DEVICE_ID "\"") != nullptr) {
+                handleLocationJson(msg, "udp", true);
+            }
+        }
+        packetSize = localUdp.parsePacket();
+    }
+}
+
 void ensureWifiAndMqtt(unsigned long now) {
     if (WiFi.status() != WL_CONNECTED) {
+        udpListening = false;
         if (lastWifiAttempt == 0 || (now - lastWifiAttempt >= WIFI_RETRY_MS)) {
             lastWifiAttempt = now;
             Serial.printf("[WiFi] Connecting to %s...\n", WIFI_SSID);
             WiFi.begin(WIFI_SSID, WIFI_PASS);
         }
         return;
+    }
+
+    if (!udpListening) {
+        if (localUdp.begin(LOCAL_TRACK_PORT)) {
+            udpListening = true;
+            Serial.printf("[UDP] Listening for radar_1 tracking on port %u\n", LOCAL_TRACK_PORT);
+        }
     }
 
     if (!mqttClient.connected()) {
@@ -301,6 +336,7 @@ void setup() {
 void loop() {
     unsigned long now = millis();
     ensureWifiAndMqtt(now);
+    readLocalUdp();
     updateServoMotion(now);
     delay(10);
 }

@@ -4,6 +4,7 @@
 #include <PubSubClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <WiFiUdp.h>
 #include <math.h>
 #include <time.h>
 #include "secrets.h"
@@ -13,6 +14,7 @@ constexpr int MAX_RADAR_TARGETS = 3;
 
 WiFiClientSecure tlsClient;
 PubSubClient mqttClient(tlsClient);
+WiFiUDP localUdp;
 
 struct RawRadarTarget {
     bool ok;
@@ -53,6 +55,8 @@ constexpr float ANGLE_CHANGE_THRESHOLD_DEG = 15.0f;
 constexpr int COUNT_DEBOUNCE_READS = 2;
 constexpr unsigned long EVENT_NOTIFY_COOLDOWN_MS = 8000;
 constexpr unsigned long PUSH_NOTIFY_COOLDOWN_MS = 15000;
+constexpr uint16_t LOCAL_TRACK_PORT = 4210;
+constexpr unsigned long LOCAL_TRACK_MS = 250;
 
 // 24h local log settings on LittleFS
 constexpr char LOG_FILE_PATH[] = "/radar_24h.jsonl";
@@ -110,6 +114,9 @@ unsigned long lastNoTargetPrint = 0;
 unsigned long lastTargetPrint = 0;
 unsigned long lastEventNotifyMs = 0;
 unsigned long lastWebPushMs = 0;
+unsigned long lastLocalTrackMs = 0;
+float lastLocalTrackAngle = 0.0f;
+bool hasLocalTrackAngle = false;
 
 // LD2450 sign-magnitude 16-bit value: top bit set = positive, cleared = negative
 static int16_t sval(uint8_t lo, uint8_t hi) {
@@ -452,6 +459,47 @@ void triggerWebPush(const char *eventType, int targetCount, const TargetSample *
     http.end();
 }
 
+void broadcastLocalTrack(const char *eventType, int targetCount, const TargetSample *primary) {
+    if (WiFi.status() != WL_CONNECTED) {
+        return;
+    }
+    uint32_t ip = static_cast<uint32_t>(WiFi.localIP());
+    uint32_t mask = static_cast<uint32_t>(WiFi.subnetMask());
+    if (ip == 0 || mask == 0) {
+        return;
+    }
+    IPAddress bcast(ip | ~mask);
+
+    int x = primary ? primary->xMm : 0;
+    int y = primary ? primary->yMm : 0;
+    uint16_t dist = primary ? primary->distMm : 0;
+    float angle = primary ? primary->angleDeg : 0.0f;
+    int speed = primary ? primary->speedCms : 0;
+
+    char packet[224];
+    int len = snprintf(
+        packet,
+        sizeof(packet),
+        "{\"device_id\":\"%s\",\"event\":\"%s\",\"target_count\":%d,"
+        "\"x_mm\":%d,\"y_mm\":%d,\"distance_mm\":%u,\"angle_deg\":%.1f,\"speed_cms\":%d}",
+        DEVICE_ID,
+        eventType,
+        targetCount,
+        x,
+        y,
+        dist,
+        angle,
+        speed
+    );
+    if (len <= 0 || static_cast<size_t>(len) >= sizeof(packet)) {
+        return;
+    }
+    if (localUdp.beginPacket(bcast, LOCAL_TRACK_PORT)) {
+        localUdp.write(reinterpret_cast<const uint8_t *>(packet), static_cast<size_t>(len));
+        localUdp.endPacket();
+    }
+}
+
 void onMqttMessage(char *topic, byte *payload, unsigned int length) {
     if (strcmp(topic, TOPIC_CMD) != 0) {
         return;
@@ -666,8 +714,20 @@ void loop() {
             }
             lastSummaryLog = now;
         }
+
+        if (confirmedPresent) {
+            const TargetSample &p = validTargets[0];
+            bool angleMoved = !hasLocalTrackAngle || (fabsf(p.angleDeg - lastLocalTrackAngle) >= 4.0f);
+            if (entered || (now - lastLocalTrackMs >= LOCAL_TRACK_MS) || angleMoved) {
+                lastLocalTrackMs = now;
+                lastLocalTrackAngle = p.angleDeg;
+                hasLocalTrackAngle = true;
+                broadcastLocalTrack("track", validCount, &p);
+            }
+        }
     } else {
         hasStableX = false;
+        hasLocalTrackAngle = false;
         pendingCount = 0;
         pendingCountStreak = 0;
         if (noTargetSinceMs == 0) {
@@ -678,6 +738,7 @@ void loop() {
             Serial.println("Searching... No valid targets in range.");
         }
         if (lastLoggedValid && (now - noTargetSinceMs >= MISSING_CONFIRM_MS)) {
+            broadcastLocalTrack("cleared", 0, nullptr);
             publishPresenceEvent("cleared", 0, nullptr);
             queueLocalLog(HistoryEntry{currentEpochSec(), now, false, 0, 0, 0, 0, 0.0f});
             hasLoggedState = true;
