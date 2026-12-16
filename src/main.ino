@@ -117,6 +117,12 @@ unsigned long lastWebPushMs = 0;
 unsigned long lastLocalTrackMs = 0;
 float lastLocalTrackAngle = 0.0f;
 bool hasLocalTrackAngle = false;
+IPAddress servoPeerIp;
+bool hasServoPeer = false;
+unsigned long lastServoPeerSeenMs = 0;
+unsigned long lastMqttMoveEventMs = 0;
+float lastMqttMoveAngle = 0.0f;
+bool hasMqttMoveAngle = false;
 
 // LD2450 sign-magnitude 16-bit value: top bit set = positive, cleared = negative
 static int16_t sval(uint8_t lo, uint8_t hi) {
@@ -498,6 +504,35 @@ void broadcastLocalTrack(const char *eventType, int targetCount, const TargetSam
         localUdp.write(reinterpret_cast<const uint8_t *>(packet), static_cast<size_t>(len));
         localUdp.endPacket();
     }
+    if (hasServoPeer && (millis() - lastServoPeerSeenMs < 30000) &&
+        localUdp.beginPacket(servoPeerIp, LOCAL_TRACK_PORT)) {
+        localUdp.write(reinterpret_cast<const uint8_t *>(packet), static_cast<size_t>(len));
+        localUdp.endPacket();
+    }
+}
+
+void pollServoUdpHandshake(unsigned long now) {
+    int packetSize = localUdp.parsePacket();
+    while (packetSize > 0) {
+        char buf[128];
+        int len = localUdp.read(buf, sizeof(buf) - 1);
+        if (len > 0) {
+            buf[len] = '\0';
+            if (strstr(buf, "\"servo_hello\"") != nullptr) {
+                IPAddress remote = localUdp.remoteIP();
+                if (!hasServoPeer || servoPeerIp != remote) {
+                    Serial.printf("[UDP] Discovered servo peer at %s\n", remote.toString().c_str());
+                }
+                servoPeerIp = remote;
+                hasServoPeer = true;
+                lastServoPeerSeenMs = now;
+            }
+        }
+        packetSize = localUdp.parsePacket();
+    }
+    if (hasServoPeer && (now - lastServoPeerSeenMs >= 30000)) {
+        hasServoPeer = false;
+    }
 }
 
 void onMqttMessage(char *topic, byte *payload, unsigned int length) {
@@ -540,13 +575,19 @@ void onMqttMessage(char *topic, byte *payload, unsigned int length) {
 }
 
 void ensureWifiAndMqtt(unsigned long now) {
+    static bool mainUdpStarted = false;
     if (WiFi.status() != WL_CONNECTED) {
+        mainUdpStarted = false;
         if (lastWifiAttempt == 0 || (now - lastWifiAttempt >= WIFI_RETRY_MS)) {
             lastWifiAttempt = now;
             Serial.printf("[WiFi] Connecting to %s...\n", WIFI_SSID);
             WiFi.begin(WIFI_SSID, WIFI_PASS);
         }
         return;
+    }
+
+    if (!mainUdpStarted) {
+        mainUdpStarted = localUdp.begin(LOCAL_TRACK_PORT);
     }
 
     if (!mqttClient.connected()) {
@@ -602,6 +643,7 @@ void setup() {
     if (WiFi.status() == WL_CONNECTED) {
         Serial.printf("[WiFi] Connected IP: %s\n", WiFi.localIP().toString().c_str());
         configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+        localUdp.begin(LOCAL_TRACK_PORT);
     }
 
     tlsClient.setInsecure(); // HiveMQ Cloud TLS without embedding expiring CA bundle
@@ -619,6 +661,9 @@ void setup() {
 void loop() {
     unsigned long now = millis();
     ensureWifiAndMqtt(now);
+    if (WiFi.status() == WL_CONNECTED) {
+        pollServoUdpHandshake(now);
+    }
 
     readRadar();
     int validCount = 0;
@@ -724,10 +769,20 @@ void loop() {
                 hasLocalTrackAngle = true;
                 broadcastLocalTrack("track", validCount, &p);
             }
+            // Fallback over MQTT if LAN UDP servo peer hasn't been discovered (e.g. router blocks broadcast)
+            bool peerActive = hasServoPeer && (now - lastServoPeerSeenMs < 30000);
+            bool mqttMoveNeeded = !hasMqttMoveAngle || (fabsf(p.angleDeg - lastMqttMoveAngle) >= 10.0f);
+            if (!peerActive && mqttMoveNeeded && (now - lastMqttMoveEventMs >= 2000)) {
+                lastMqttMoveEventMs = now;
+                lastMqttMoveAngle = p.angleDeg;
+                hasMqttMoveAngle = true;
+                publishPresenceEvent("moved", validCount, &p);
+            }
         }
     } else {
         hasStableX = false;
         hasLocalTrackAngle = false;
+        hasMqttMoveAngle = false;
         pendingCount = 0;
         pendingCountStreak = 0;
         if (noTargetSinceMs == 0) {

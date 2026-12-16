@@ -14,7 +14,7 @@
 constexpr char TOPIC_EVENT[] = "monitorx/" RADAR_DEVICE_ID "/event";
 constexpr char TOPIC_TELEMETRY[] = "monitorx/" RADAR_DEVICE_ID "/telemetry";
 constexpr uint16_t LOCAL_TRACK_PORT = 4210;
-constexpr bool FOLLOW_LIVE_TELEMETRY = false; // Local UDP already tracks continuously 24/7
+constexpr bool FOLLOW_LIVE_TELEMETRY = true; // Also track MQTT telemetry if UI stream is open
 
 Servo targetServo;
 WiFiClientSecure tlsClient;
@@ -53,6 +53,9 @@ bool hasRadarAngle = false;
 bool hasStableX = false;
 
 bool udpListening = false;
+unsigned long udpRxCount = 0;
+unsigned long mqttRxCount = 0;
+unsigned long lastUdpHelloMs = 0;
 unsigned long lastServoUpdate = 0;
 unsigned long lastLogTime = 0;
 unsigned long lastNoTargetMsg = 0;
@@ -195,7 +198,26 @@ void onMqttMessage(char *topic, byte *payload, unsigned int length) {
         return;
     }
 
+    mqttRxCount++;
     handleLocationJson(msg, "MQTT", isTelemetryTopic);
+}
+
+void sendUdpServoHello() {
+    if (!udpListening || WiFi.status() != WL_CONNECTED) {
+        return;
+    }
+    uint32_t ip = static_cast<uint32_t>(WiFi.localIP());
+    uint32_t mask = static_cast<uint32_t>(WiFi.subnetMask());
+    if (ip == 0 || mask == 0) {
+        return;
+    }
+    IPAddress bcast(ip | ~mask);
+    char hello[64];
+    int len = snprintf(hello, sizeof(hello), "{\"servo_hello\":\"%s\"}", RADAR_DEVICE_ID);
+    if (len > 0 && localUdp.beginPacket(bcast, LOCAL_TRACK_PORT)) {
+        localUdp.write(reinterpret_cast<const uint8_t *>(hello), static_cast<size_t>(len));
+        localUdp.endPacket();
+    }
 }
 
 void readLocalUdp() {
@@ -208,7 +230,8 @@ void readLocalUdp() {
         int len = localUdp.read(msg, sizeof(msg) - 1);
         if (len > 0) {
             msg[len] = '\0';
-            if (strstr(msg, "\"" RADAR_DEVICE_ID "\"") != nullptr) {
+            if (strstr(msg, "\"" RADAR_DEVICE_ID "\"") != nullptr && strstr(msg, "\"servo_hello\"") == nullptr) {
+                udpRxCount++;
                 handleLocationJson(msg, "UDP", true);
             }
         }
@@ -231,7 +254,12 @@ void ensureWifiAndMqtt(unsigned long now) {
         if (localUdp.begin(LOCAL_TRACK_PORT)) {
             udpListening = true;
             Serial.printf("[UDP] Listening for %s on port %u\n", RADAR_DEVICE_ID, LOCAL_TRACK_PORT);
+            sendUdpServoHello();
+            lastUdpHelloMs = now;
         }
+    } else if (now - lastUdpHelloMs >= 5000) {
+        lastUdpHelloMs = now;
+        sendUdpServoHello();
     }
 
     if (!mqttClient.connected()) {
@@ -257,7 +285,7 @@ void ensureWifiAndMqtt(unsigned long now) {
 
 void setup() {
     Serial.begin(115200);
-    delay(1000);
+    delay(1500);
 
     // Allocate timer and attach servo
     ESP32PWM::allocateTimer(0);
@@ -338,6 +366,14 @@ void loop() {
         }
     } else if (now - lastNoTargetMsg >= NO_TARGET_LOG_MS) {
         lastNoTargetMsg = now;
-        Serial.println("Waiting for target location (UDP/MQTT)...");
+        Serial.printf(
+            "Waiting for target... (WiFi=%s IP=%s MQTT=%s UDP_rx=%lu MQTT_rx=%lu Angle=%d)\n",
+            WiFi.status() == WL_CONNECTED ? "OK" : "DOWN",
+            WiFi.localIP().toString().c_str(),
+            mqttClient.connected() ? "OK" : "DOWN",
+            udpRxCount,
+            mqttRxCount,
+            lastAppliedAngle
+        );
     }
 }
