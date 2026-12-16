@@ -1,0 +1,306 @@
+#include <Arduino.h>
+#include <ESP32Servo.h>
+#include <PubSubClient.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include "secrets.h"
+
+// Target radar device ID published by main.ino
+#define RADAR_DEVICE_ID "radar_1"
+
+constexpr char TOPIC_EVENT[] = "monitorx/" RADAR_DEVICE_ID "/event";
+constexpr char TOPIC_TELEMETRY[] = "monitorx/" RADAR_DEVICE_ID "/telemetry";
+
+// Set true if you also want the servo to follow live telemetry while UI stream is active.
+// Leave false to turn only on confirmed arrival / headcount events ("entered" / "count_changed").
+constexpr bool FOLLOW_LIVE_TELEMETRY = false;
+
+// Servo hardware configuration (GPIO 21 is safe on most ESP32-S3-CAM boards; avoid camera & strapping pins)
+constexpr int SERVO_PIN = 21;
+constexpr int SERVO_MIN_US = 500;
+constexpr int SERVO_MAX_US = 2400;
+constexpr int SERVO_MIN_DEG = 15;
+constexpr int SERVO_MAX_DEG = 165;
+constexpr int SERVO_CENTER_DEG = 90;
+constexpr int SERVO_OFFSET_DEG = 0;     // Mechanical trim if camera isn't dead-center at 90 deg
+constexpr bool INVERT_SERVO = false;    // Flip true if servo turns opposite to subject
+constexpr int ANGLE_DEADBAND_DEG = 3;   // Ignore tiny angle fluctuations
+
+// Smooth slew & power-saving detach (reduces jitter and peak current draw)
+constexpr int SLEW_STEP_DEG = 2;
+constexpr unsigned long SLEW_INTERVAL_MS = 18;
+constexpr unsigned long DETACH_IDLE_MS = 800;
+constexpr unsigned long RETURN_CENTER_AFTER_CLEAR_MS = 5000; // 0 disables auto-center
+
+constexpr unsigned long WIFI_RETRY_MS = 15000;
+constexpr unsigned long MQTT_RETRY_MS = 5000;
+
+struct SubjectLocation {
+    bool valid;
+    char event[24];
+    int targetCount;
+    int xMm;
+    int yMm;
+    uint16_t distMm;
+    float angleDeg;
+    int speedCms;
+    unsigned long receivedAtMs;
+};
+
+WiFiClientSecure tlsClient;
+PubSubClient mqttClient(tlsClient);
+Servo camServo;
+
+SubjectLocation latestLocation{};
+bool servoAttached = false;
+int currentServoDeg = SERVO_CENTER_DEG;
+int targetServoDeg = SERVO_CENTER_DEG;
+unsigned long lastSlewStepMs = 0;
+unsigned long lastServoMoveMs = 0;
+unsigned long clearedAtMs = 0;
+bool returnToCenterPending = false;
+
+unsigned long lastWifiAttempt = 0;
+unsigned long lastMqttAttempt = 0;
+
+static bool extractJsonNumber(const char *json, const char *key, double *outVal) {
+    char pattern[48];
+    snprintf(pattern, sizeof(pattern), "\"%s\":", key);
+    const char *p = strstr(json, pattern);
+    if (!p) {
+        return false;
+    }
+    p += strlen(pattern);
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    char *endPtr = nullptr;
+    double val = strtod(p, &endPtr);
+    if (endPtr == p) {
+        return false;
+    }
+    *outVal = val;
+    return true;
+}
+
+static bool extractJsonString(const char *json, const char *key, char *outBuf, size_t outSize) {
+    char pattern[48];
+    snprintf(pattern, sizeof(pattern), "\"%s\":\"", key);
+    const char *p = strstr(json, pattern);
+    if (!p) {
+        return false;
+    }
+    p += strlen(pattern);
+    const char *end = strchr(p, '"');
+    if (!end) {
+        return false;
+    }
+    size_t len = min<size_t>(static_cast<size_t>(end - p), outSize - 1);
+    memcpy(outBuf, p, len);
+    outBuf[len] = '\0';
+    return true;
+}
+
+int radarAngleToServoDeg(float radarAngleDeg) {
+    float mapped = INVERT_SERVO ? (90.0f + radarAngleDeg) : (90.0f - radarAngleDeg);
+    mapped += static_cast<float>(SERVO_OFFSET_DEG);
+    int clamped = constrain(static_cast<int>(lroundf(mapped)), SERVO_MIN_DEG, SERVO_MAX_DEG);
+    return clamped;
+}
+
+void attachServoIfNeeded() {
+    if (!servoAttached) {
+        camServo.setPeriodHertz(50);
+        camServo.attach(SERVO_PIN, SERVO_MIN_US, SERVO_MAX_US);
+        servoAttached = true;
+    }
+}
+
+void commandServoAngle(int nextDeg, const char *reason) {
+    nextDeg = constrain(nextDeg, SERVO_MIN_DEG, SERVO_MAX_DEG);
+    if (abs(nextDeg - targetServoDeg) < ANGLE_DEADBAND_DEG && abs(nextDeg - currentServoDeg) < ANGLE_DEADBAND_DEG) {
+        return;
+    }
+    targetServoDeg = nextDeg;
+    attachServoIfNeeded();
+    lastServoMoveMs = millis();
+    Serial.printf("[Servo] Moving %d -> %d deg (%s)\n", currentServoDeg, targetServoDeg, reason);
+}
+
+void updateServoMotion(unsigned long now) {
+    if (returnToCenterPending && RETURN_CENTER_AFTER_CLEAR_MS > 0 &&
+        (now - clearedAtMs >= RETURN_CENTER_AFTER_CLEAR_MS)) {
+        returnToCenterPending = false;
+        commandServoAngle(SERVO_CENTER_DEG, "room cleared timeout");
+    }
+
+    if (currentServoDeg != targetServoDeg && (now - lastSlewStepMs >= SLEW_INTERVAL_MS)) {
+        lastSlewStepMs = now;
+        attachServoIfNeeded();
+        if (currentServoDeg < targetServoDeg) {
+            currentServoDeg = min(currentServoDeg + SLEW_STEP_DEG, targetServoDeg);
+        } else {
+            currentServoDeg = max(currentServoDeg - SLEW_STEP_DEG, targetServoDeg);
+        }
+        camServo.write(currentServoDeg);
+        lastServoMoveMs = now;
+
+        if (currentServoDeg == targetServoDeg) {
+            Serial.printf("[Servo] Reached target angle: %d deg\n", currentServoDeg);
+        }
+    }
+
+    if (servoAttached && currentServoDeg == targetServoDeg && (now - lastServoMoveMs >= DETACH_IDLE_MS)) {
+        camServo.detach();
+        servoAttached = false;
+    }
+}
+
+void onMqttMessage(char *topic, byte *payload, unsigned int length) {
+    char msg[1280];
+    size_t copyLen = min<size_t>(length, sizeof(msg) - 1);
+    memcpy(msg, payload, copyLen);
+    msg[copyLen] = '\0';
+
+    bool isEventTopic = (strcmp(topic, TOPIC_EVENT) == 0);
+    bool isTelemetryTopic = (strcmp(topic, TOPIC_TELEMETRY) == 0);
+    if (!isEventTopic && !(FOLLOW_LIVE_TELEMETRY && isTelemetryTopic)) {
+        return;
+    }
+
+    char eventName[24] = "telemetry";
+    if (isEventTopic) {
+        extractJsonString(msg, "event", eventName, sizeof(eventName));
+    }
+
+    if (strcmp(eventName, "cleared") == 0) {
+        latestLocation.valid = false;
+        clearedAtMs = millis();
+        returnToCenterPending = (RETURN_CENTER_AFTER_CLEAR_MS > 0);
+        Serial.println("[Location] Room cleared -> center timer armed");
+        return;
+    }
+
+    double xVal = 0.0, yVal = 0.0, distVal = 0.0, angleVal = 0.0, countVal = 0.0, speedVal = 0.0;
+    bool hasX = extractJsonNumber(msg, "x_mm", &xVal);
+    bool hasY = extractJsonNumber(msg, "y_mm", &yVal);
+    bool hasCount = extractJsonNumber(msg, "target_count", &countVal);
+
+    if (isTelemetryTopic && (!hasCount || countVal <= 0)) {
+        return;
+    }
+    if (!hasX || !hasY || yVal <= 0) {
+        return;
+    }
+
+    bool hasAngle = extractJsonNumber(msg, "angle_deg", &angleVal);
+    if (!hasAngle) {
+        angleVal = atan2f(static_cast<float>(xVal), static_cast<float>(yVal)) * (180.0f / PI);
+    }
+    bool hasDist = extractJsonNumber(msg, "distance_mm", &distVal);
+    if (!hasDist) {
+        distVal = hypotf(static_cast<float>(xVal), static_cast<float>(yVal));
+    }
+    extractJsonNumber(msg, "speed_cms", &speedVal);
+
+    latestLocation.valid = true;
+    strncpy(latestLocation.event, eventName, sizeof(latestLocation.event) - 1);
+    latestLocation.event[sizeof(latestLocation.event) - 1] = '\0';
+    latestLocation.targetCount = hasCount ? static_cast<int>(countVal) : 1;
+    latestLocation.xMm = static_cast<int>(lround(xVal));
+    latestLocation.yMm = static_cast<int>(lround(yVal));
+    latestLocation.distMm = static_cast<uint16_t>(lround(distVal));
+    latestLocation.angleDeg = static_cast<float>(angleVal);
+    latestLocation.speedCms = static_cast<int>(lround(speedVal));
+    latestLocation.receivedAtMs = millis();
+    returnToCenterPending = false;
+
+    int nextServoDeg = radarAngleToServoDeg(latestLocation.angleDeg);
+    Serial.printf(
+        "[Location] event=%s count=%d | X=%d mm Y=%d mm Dist=%u mm Angle=%.1f deg Speed=%d cm/s -> Servo=%d deg\n",
+        latestLocation.event,
+        latestLocation.targetCount,
+        latestLocation.xMm,
+        latestLocation.yMm,
+        latestLocation.distMm,
+        latestLocation.angleDeg,
+        latestLocation.speedCms,
+        nextServoDeg
+    );
+
+    commandServoAngle(nextServoDeg, latestLocation.event);
+}
+
+void ensureWifiAndMqtt(unsigned long now) {
+    if (WiFi.status() != WL_CONNECTED) {
+        if (lastWifiAttempt == 0 || (now - lastWifiAttempt >= WIFI_RETRY_MS)) {
+            lastWifiAttempt = now;
+            Serial.printf("[WiFi] Connecting to %s...\n", WIFI_SSID);
+            WiFi.begin(WIFI_SSID, WIFI_PASS);
+        }
+        return;
+    }
+
+    if (!mqttClient.connected()) {
+        if (lastMqttAttempt == 0 || (now - lastMqttAttempt >= MQTT_RETRY_MS)) {
+            lastMqttAttempt = now;
+            String clientId = String("monitorx-servo-") + String(random(0xffff), HEX);
+            Serial.printf("[MQTT] Connecting to %s:%u...\n", MQTT_HOST, MQTT_PORT);
+            if (mqttClient.connect(clientId.c_str(), MQTT_USER, MQTT_PASS)) {
+                mqttClient.subscribe(TOPIC_EVENT);
+                if (FOLLOW_LIVE_TELEMETRY) {
+                    mqttClient.subscribe(TOPIC_TELEMETRY);
+                }
+                Serial.printf("[MQTT] Subscribed to %s\n", TOPIC_EVENT);
+            } else {
+                Serial.printf("[MQTT] Connect failed, rc=%d\n", mqttClient.state());
+            }
+        }
+        return;
+    }
+
+    mqttClient.loop();
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(200);
+
+    // Center servo briefly at boot, then detach to save holding current
+    ESP32PWM::allocateTimer(0);
+    attachServoIfNeeded();
+    camServo.write(SERVO_CENTER_DEG);
+    delay(350);
+    camServo.detach();
+    servoAttached = false;
+
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - start < 8000)) {
+        delay(250);
+        Serial.print(".");
+    }
+    Serial.println();
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("[WiFi] Connected IP: %s\n", WiFi.localIP().toString().c_str());
+    }
+
+    tlsClient.setInsecure();
+    mqttClient.setServer(MQTT_HOST, MQTT_PORT);
+    mqttClient.setBufferSize(1536);
+    mqttClient.setCallback(onMqttMessage);
+
+    Serial.println("System Initialized: ESP32-S3 Servo Tracker listening via MQTT");
+}
+
+void loop() {
+    unsigned long now = millis();
+    ensureWifiAndMqtt(now);
+    updateServoMotion(now);
+    delay(10);
+}
