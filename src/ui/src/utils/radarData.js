@@ -324,12 +324,66 @@ export function normalizeHistoryEntries(entries, deviceId) {
   });
 }
 
-export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onStatus, onError }) {
+export function normalizePhotoMessage(parsed, fallbackDeviceId = "radar_1") {
+  if (!parsed || typeof parsed.image_b64 !== "string" || !parsed.image_b64.length) {
+    return null;
+  }
+  const tsMs = parsed.ts && parsed.ts > 1700000000 ? parsed.ts * 1000 : Date.now();
+  const format = parsed.format === "png" ? "png" : "jpeg";
+  return {
+    id: `photo-${parsed.ts || 0}-${parsed.uptime_ms || 0}-${parsed.image_b64.length}`,
+    createdAt: new Date(tsMs).toISOString(),
+    deviceId: parsed.device_id || fallbackDeviceId,
+    event: parsed.event || "entered",
+    targetCount: Number(parsed.target_count ?? 1),
+    xMm: Number(parsed.x_mm ?? 0),
+    yMm: Number(parsed.y_mm ?? 0),
+    distanceMm: Number(parsed.distance_mm ?? 0),
+    angleDeg: Number(parsed.angle_deg ?? 0),
+    width: Number(parsed.width ?? 0),
+    height: Number(parsed.height ?? 0),
+    dataUrl: `data:image/${format};base64,${parsed.image_b64}`
+  };
+}
+
+const PHOTOS_STORAGE_KEY = "monitorx_photos_v1";
+
+export function loadSavedPhotos() {
+  try {
+    const raw = localStorage.getItem(PHOTOS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function savePhotos(photos) {
+  let slice = photos.slice(0, 8);
+  while (slice.length > 0) {
+    try {
+      localStorage.setItem(PHOTOS_STORAGE_KEY, JSON.stringify(slice));
+      return;
+    } catch {
+      slice = slice.slice(0, slice.length - 1);
+    }
+  }
+}
+
+export function clearSavedPhotos() {
+  try {
+    localStorage.removeItem(PHOTOS_STORAGE_KEY);
+  } catch {
+    // Ignore storage failures
+  }
+}
+
+export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onPhoto, onStatus, onError }) {
   if (!cfg.mqttUrl?.trim() || !cfg.mqttUser?.trim() || !cfg.mqttPass) {
     onError?.(
       new Error("Enter MQTT username, password & broker URL in Settings")
     );
-    return { syncHistory: () => {}, disconnect: () => {} };
+    return { syncHistory: () => {}, snapPhoto: () => {}, disconnect: () => {} };
   }
 
   const deviceId = (cfg.mqttDeviceId || "radar_1").trim();
@@ -337,6 +391,7 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onSt
   const topicTelemetry = `monitorx/${deviceId}/telemetry`;
   const topicHistory = `monitorx/${deviceId}/history`;
   const topicEvent = `monitorx/${deviceId}/event`;
+  const topicPhoto = `monitorx/${deviceId}/photo`;
 
   let wsUrl = cfg.mqttUrl.trim();
   if (!wsUrl.startsWith("wss://") && !wsUrl.startsWith("ws://")) {
@@ -359,7 +414,7 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onSt
 
   client.on("connect", () => {
     onStatus?.(true);
-    client.subscribe([topicTelemetry, topicHistory, topicEvent], (err) => {
+    client.subscribe([topicTelemetry, topicHistory, topicEvent, topicPhoto], (err) => {
       if (err) {
         onError?.(err);
         return;
@@ -384,6 +439,11 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onSt
         onHistory?.(normalizeHistoryEntries(parsed.entries, parsed.device_id || deviceId));
       } else if (topic === topicEvent) {
         onEvent?.(parsed);
+      } else if (topic === topicPhoto) {
+        const photo = normalizePhotoMessage(parsed, deviceId);
+        if (photo) {
+          onPhoto?.(photo);
+        }
       }
     } catch {
       // Ignore malformed JSON frames
@@ -416,6 +476,7 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onSt
 
   return {
     syncHistory: () => sendCmd({ action: "sync_history" }),
+    snapPhoto: () => sendCmd({ action: "snap" }),
     disconnect: () => {
       clearInterval(leaseTimer);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -542,7 +603,8 @@ export async function sendPresenceNotification(title, body) {
     icon: "./icon-192.png",
     badge: "./icon-192.png",
     tag: "monitorx-presence",
-    renotify: true
+    renotify: true,
+    data: { url: "./?tab=photos" }
   };
   try {
     if ("serviceWorker" in navigator) {
@@ -552,7 +614,12 @@ export async function sendPresenceNotification(title, body) {
         return true;
       }
     }
-    new Notification(title, options);
+    const notif = new Notification(title, options);
+    notif.onclick = () => {
+      window.focus();
+      window.dispatchEvent(new CustomEvent("monitorx:open-tab", { detail: "photos" }));
+      notif.close();
+    };
     return true;
   } catch {
     return false;

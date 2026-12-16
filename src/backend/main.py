@@ -662,7 +662,7 @@ def _handle_push_send(
             "tag": "monitorx-presence",
             "device_id": device_id,
             "event": event_name,
-            "url": "./",
+            "url": "./?tab=photos",
         }
     )
 

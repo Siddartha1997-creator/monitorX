@@ -4,6 +4,7 @@ import SettingsModal from "./components/SettingsModal";
 import {
   buildTrailFromRows,
   clearConfig,
+  clearSavedPhotos,
   connectHiveMqStream,
   extractTargetFromRow,
   extractTargetsFromRow,
@@ -11,8 +12,10 @@ import {
   formatAge,
   generateDemoRow,
   loadConfig,
+  loadSavedPhotos,
   playSonarPing,
   saveConfig,
+  savePhotos,
   sendPresenceNotification,
   subscribeAppwriteRealtime,
   subscribeWebPush,
@@ -21,8 +24,21 @@ import {
 
 const ALERTS_STORAGE_KEY = "monitorx_alerts_enabled";
 
+function readInitialTab() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("tab") === "photos" ? "photos" : "radar";
+  } catch {
+    return "radar";
+  }
+}
+
 export default function App({ needRefresh, onUpdateSW }) {
   const [config, setConfig] = useState(loadConfig);
+  const [activeTab, setActiveTab] = useState(readInitialTab);
+  const [photos, setPhotos] = useState(loadSavedPhotos);
+  const [selectedPhotoId, setSelectedPhotoId] = useState(null);
+  const [unreadPhotos, setUnreadPhotos] = useState(0);
   const [maxRangeMm, setMaxRangeMm] = useState(6000);
   const [demoMode, setDemoMode] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(false);
@@ -48,10 +64,17 @@ export default function App({ needRefresh, onUpdateSW }) {
   const lastNotifyAtRef = useRef(0);
   const soundEnabledRef = useRef(soundEnabled);
   const alertsEnabledRef = useRef(alertsEnabled);
+  const activeTabRef = useRef(activeTab);
   const mqttCtrlRef = useRef(null);
 
   soundEnabledRef.current = soundEnabled;
   alertsEnabledRef.current = alertsEnabled;
+  activeTabRef.current = activeTab;
+
+  const openPhotosTab = useCallback(() => {
+    setActiveTab("photos");
+    setUnreadPhotos(0);
+  }, []);
 
   const refreshLive = useCallback(async () => {
     if (demoMode) {
@@ -129,6 +152,20 @@ export default function App({ needRefresh, onUpdateSW }) {
             setAlertBanner({ title, body });
             sendPresenceNotification(title, body);
           }
+        },
+        onPhoto: (photo) => {
+          setPhotos((prev) => {
+            if (prev.some((p) => p.id === photo.id)) {
+              return prev;
+            }
+            const next = [photo, ...prev].slice(0, 8);
+            savePhotos(next);
+            if (activeTabRef.current !== "photos") {
+              setUnreadPhotos((n) => n + 1);
+            }
+            return next;
+          });
+          setSelectedPhotoId(photo.id);
         },
         onError: (err) => {
           setLastError(err?.message || "HiveMQ connection failed");
@@ -215,6 +252,25 @@ export default function App({ needRefresh, onUpdateSW }) {
     window.addEventListener("beforeinstallprompt", onPrompt);
     return () => window.removeEventListener("beforeinstallprompt", onPrompt);
   }, []);
+
+  useEffect(() => {
+    const onWindowTab = (event) => {
+      if (event?.detail === "photos") {
+        openPhotosTab();
+      }
+    };
+    const onSwMessage = (event) => {
+      if (event?.data?.type === "OPEN_TAB" && event.data.tab === "photos") {
+        openPhotosTab();
+      }
+    };
+    window.addEventListener("monitorx:open-tab", onWindowTab);
+    navigator.serviceWorker?.addEventListener("message", onSwMessage);
+    return () => {
+      window.removeEventListener("monitorx:open-tab", onWindowTab);
+      navigator.serviceWorker?.removeEventListener("message", onSwMessage);
+    };
+  }, [openPhotosTab]);
 
   useEffect(() => {
     if (!alertBanner) return undefined;
@@ -456,16 +512,175 @@ export default function App({ needRefresh, onUpdateSW }) {
             <strong>{alertBanner.title}</strong>
             <div className="muted">{alertBanner.body}</div>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={() => setAlertBanner(null)}
-          >
-            Dismiss
-          </button>
+          <div className="toast-actions">
+            <button
+              type="button"
+              className="btn btn-sm btn-accent"
+              onClick={() => {
+                openPhotosTab();
+                setAlertBanner(null);
+              }}
+            >
+              View Photo
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => setAlertBanner(null)}
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
+      <nav className="tab-bar" aria-label="Views">
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === "radar" ? "active" : ""}`}
+          onClick={() => setActiveTab("radar")}
+        >
+          Radar Scope
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === "photos" ? "active" : ""}`}
+          onClick={openPhotosTab}
+        >
+          <span>Photos</span>
+          {(unreadPhotos > 0 || photos.length > 0) && (
+            <span className={`tab-badge ${unreadPhotos > 0 ? "unread" : ""}`}>
+              {unreadPhotos > 0 ? `${unreadPhotos} new` : photos.length}
+            </span>
+          )}
+        </button>
+      </nav>
+
+      {activeTab === "photos" ? (
+        <main className="photos-layout">
+          <section className="card photo-viewer-card">
+            <div className="panel-header">
+              <div>
+                <h2>Proximity Snapshots</h2>
+                <span className="muted">
+                  Captured by ESP32-S3-CAM on new arrivals ({photos.length} saved)
+                </span>
+              </div>
+              <div className="photo-actions">
+                {config.mode === "mqtt" && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-accent"
+                    disabled={!streamReady}
+                    onClick={() => mqttCtrlRef.current?.snapPhoto?.()}
+                  >
+                    Snap Now
+                  </button>
+                )}
+                {photos.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => {
+                      clearSavedPhotos();
+                      setPhotos([]);
+                      setSelectedPhotoId(null);
+                      setUnreadPhotos(0);
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {(() => {
+              const activePhoto =
+                photos.find((p) => p.id === selectedPhotoId) || photos[0] || null;
+              if (!activePhoto) {
+                return (
+                  <div className="photo-empty">
+                    <p>No arrival photos received yet.</p>
+                    <span className="muted">
+                      When a new person enters proximity (or you tap Snap Now), the ESP32-S3-CAM
+                      publishes the snapshot here automatically.
+                    </span>
+                  </div>
+                );
+              }
+              const capturedTime = new Date(activePhoto.createdAt).toLocaleString();
+              return (
+                <div className="photo-viewer">
+                  <div className="photo-frame">
+                    <img
+                      src={activePhoto.dataUrl}
+                      alt={`Capture from ${activePhoto.deviceId}`}
+                      className="photo-img"
+                    />
+                  </div>
+                  <div className="photo-meta">
+                    <div>
+                      <strong>
+                        {activePhoto.event === "manual"
+                          ? "Manual snapshot"
+                          : "New person in proximity"}
+                      </strong>
+                      <div className="muted">
+                        {capturedTime} · {activePhoto.width}×{activePhoto.height}
+                        {activePhoto.distanceMm > 0
+                          ? ` · ${(activePhoto.distanceMm / 1000).toFixed(2)} m (X: ${activePhoto.xMm} mm, Y: ${activePhoto.yMm} mm)`
+                          : ""}
+                      </div>
+                    </div>
+                    <a
+                      className="btn btn-sm btn-ghost"
+                      href={activePhoto.dataUrl}
+                      download={`monitorx-${activePhoto.id}.jpg`}
+                    >
+                      Save JPEG
+                    </a>
+                  </div>
+                </div>
+              );
+            })()}
+          </section>
+
+          {photos.length > 1 && (
+            <section className="card">
+              <div className="panel-header">
+                <h2>Recent Captures</h2>
+                <span className="muted">Tap a photo to inspect</span>
+              </div>
+              <div className="photo-grid">
+                {photos.map((photo) => {
+                  const isSelected =
+                    (selectedPhotoId ? photo.id === selectedPhotoId : photo.id === photos[0]?.id);
+                  return (
+                    <button
+                      key={photo.id}
+                      type="button"
+                      className={`photo-thumb ${isSelected ? "active" : ""}`}
+                      onClick={() => setSelectedPhotoId(photo.id)}
+                    >
+                      <img src={photo.dataUrl} alt="" />
+                      <span className="photo-thumb-meta">
+                        {new Date(photo.createdAt).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          second: "2-digit"
+                        })}
+                        {photo.distanceMm > 0
+                          ? ` · ${(photo.distanceMm / 1000).toFixed(1)}m`
+                          : ""}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+        </main>
+      ) : (
       <main className="workspace">
         <section className="radar-panel card">
           <div className="panel-header">
@@ -609,6 +824,7 @@ export default function App({ needRefresh, onUpdateSW }) {
           </section>
         </aside>
       </main>
+      )}
 
       <SettingsModal
         open={settingsOpen}

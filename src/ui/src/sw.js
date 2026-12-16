@@ -24,7 +24,7 @@ self.addEventListener("push", (event) => {
     badge: "./icon-192.png",
     tag: data.tag || "monitorx-presence",
     renotify: true,
-    data: { url: data.url || "./" }
+    data: { url: data.url || "./?tab=photos" }
   };
 
   event.waitUntil(
@@ -45,16 +45,17 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const targetUrl = new URL(
-    event.notification.data?.url || "./",
+    event.notification.data?.url || "./?tab=photos",
     self.registration.scope
   ).href;
 
   event.waitUntil(
     self.clients
       .matchAll({ type: "window", includeUncontrolled: true })
-      .then((clients) => {
+      .then(async (clients) => {
         for (const client of clients) {
           if (client.url.startsWith(self.registration.scope) && "focus" in client) {
+            client.postMessage({ type: "OPEN_TAB", tab: "photos" });
             return client.focus();
           }
         }

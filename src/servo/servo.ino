@@ -1,72 +1,70 @@
 #include <Arduino.h>
-#include <ESP32Servo.h>
 #include <PubSubClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
-#include <WiFiUdp.h>
-#include <math.h>
+#include <esp_camera.h>
+#include <mbedtls/base64.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "secrets.h"
 
 #define RADAR_DEVICE_ID "radar_1"
 
 constexpr char TOPIC_EVENT[] = "monitorx/" RADAR_DEVICE_ID "/event";
-constexpr char TOPIC_TELEMETRY[] = "monitorx/" RADAR_DEVICE_ID "/telemetry";
-constexpr uint16_t LOCAL_TRACK_PORT = 4210;
-constexpr bool FOLLOW_LIVE_TELEMETRY = true; // Also track MQTT telemetry if UI stream is open
+constexpr char TOPIC_CMD[] = "monitorx/" RADAR_DEVICE_ID "/cmd";
+constexpr char TOPIC_PHOTO[] = "monitorx/" RADAR_DEVICE_ID "/photo";
 
-Servo targetServo;
-WiFiClientSecure tlsClient;
-PubSubClient mqttClient(tlsClient);
-WiFiUDP localUdp;
+// Standard ESP32-S3-WROOM-1 CAM (Freenove / ESP32-S3-EYE OV2640/OV3660) pinout
+constexpr int CAM_PIN_PWDN = -1;
+constexpr int CAM_PIN_RESET = -1;
+constexpr int CAM_PIN_XCLK = 15;
+constexpr int CAM_PIN_SIOD = 4;
+constexpr int CAM_PIN_SIOC = 5;
+constexpr int CAM_PIN_Y9 = 16;
+constexpr int CAM_PIN_Y8 = 17;
+constexpr int CAM_PIN_Y7 = 18;
+constexpr int CAM_PIN_Y6 = 12;
+constexpr int CAM_PIN_Y5 = 10;
+constexpr int CAM_PIN_Y4 = 8;
+constexpr int CAM_PIN_Y3 = 9;
+constexpr int CAM_PIN_Y2 = 11;
+constexpr int CAM_PIN_VSYNC = 6;
+constexpr int CAM_PIN_HREF = 7;
+constexpr int CAM_PIN_PCLK = 13;
 
-// Pin & mount configuration (keep 13 for test; switch to 21 when camera is attached)
-constexpr int SERVO_PIN = 13;
-constexpr bool INVERT_SERVO = false;
-constexpr int SERVO_OFFSET_DEG = 0;
-
-// Tracking & performance parameters
-constexpr int MIN_X_MM = -3000;
-constexpr int MAX_X_MM = 3000;
-constexpr int DEADBAND_MM = 35; // Ignores minor target jitter
-
-// Fixed-point smoothing (SCALE = 256; ALPHA_NUM = 64 -> ~0.25 weight)
-constexpr int SCALE = 256;
-constexpr int ALPHA_NUM = 64;
-
-constexpr unsigned long SERVO_INTERVAL_MS = 20;     // Matches standard 50Hz frame rate
-constexpr unsigned long LOG_INTERVAL_MS = 150;      // Rate-limits UART TX traffic
-constexpr unsigned long NO_TARGET_LOG_MS = 2000;
-constexpr unsigned long RETURN_CENTER_MS = 5000;    // 0 disables auto-center
 constexpr unsigned long WIFI_RETRY_MS = 15000;
 constexpr unsigned long MQTT_RETRY_MS = 5000;
+constexpr unsigned long CAPTURE_COOLDOWN_MS = 8000;
+constexpr unsigned long STATUS_LOG_MS = 5000;
+constexpr size_t MQTT_PACKET_BUF_BYTES = 49152; // Supports ~34 KB JPEG base64 payload
 
-int fixedFilteredAngle = 90 * SCALE;
-int lastAppliedAngle = 90;
-int lastStableX = 0;
-int latestRawX = 0;
-int latestRawY = 0;
-uint16_t latestDistMm = 0;
-float latestRadarAngleDeg = 0.0f;
-bool hasRadarAngle = false;
-bool hasStableX = false;
+WiFiClientSecure tlsClient;
+PubSubClient mqttClient(tlsClient);
 
-bool udpListening = false;
-unsigned long udpRxCount = 0;
-unsigned long mqttRxCount = 0;
-unsigned long lastUdpHelloMs = 0;
-unsigned long lastServoUpdate = 0;
-unsigned long lastLogTime = 0;
-unsigned long lastNoTargetMsg = 0;
-unsigned long lastValidTargetTime = 0;
+bool cameraReady = false;
+int lastKnownCount = 0;
+
+struct CaptureRequest {
+    bool pending;
+    char event[24];
+    int targetCount;
+    int xMm;
+    int yMm;
+    uint16_t distMm;
+    float angleDeg;
+};
+
+CaptureRequest pendingCapture{};
+unsigned long lastCaptureMs = 0;
 unsigned long lastWifiAttempt = 0;
 unsigned long lastMqttAttempt = 0;
+unsigned long lastStatusLogMs = 0;
+unsigned long photosSent = 0;
 
-int smoothAngleFixed(int targetAngle) {
-    int targetScaled = targetAngle * SCALE;
-    fixedFilteredAngle += ((targetScaled - fixedFilteredAngle) * ALPHA_NUM) / SCALE;
-    return (fixedFilteredAngle + (SCALE / 2)) / SCALE;
+unsigned long currentEpochSec() {
+    time_t nowSec = time(nullptr);
+    return (nowSec > 1700000000) ? static_cast<unsigned long>(nowSec) : 0UL;
 }
 
 static bool extractJsonNumber(const char *json, const char *key, double *outVal) {
@@ -107,141 +105,234 @@ static bool extractJsonString(const char *json, const char *key, char *outBuf, s
     return true;
 }
 
-void updateTargetFromRadar(int rawX, int rawY, uint16_t distMm, float radarAngleDeg, bool usePolarAngle, const char *source, const char *eventName) {
-    lastValidTargetTime = millis();
-    latestRawX = constrain(rawX, MIN_X_MM, MAX_X_MM);
-    latestRawY = rawY;
-    latestDistMm = distMm;
-    latestRadarAngleDeg = radarAngleDeg;
-    hasRadarAngle = usePolarAngle;
+bool initCamera() {
+    camera_config_t config{};
+    config.ledc_channel = LEDC_CHANNEL_0;
+    config.ledc_timer = LEDC_TIMER_0;
+    config.pin_d0 = CAM_PIN_Y2;
+    config.pin_d1 = CAM_PIN_Y3;
+    config.pin_d2 = CAM_PIN_Y4;
+    config.pin_d3 = CAM_PIN_Y5;
+    config.pin_d4 = CAM_PIN_Y6;
+    config.pin_d5 = CAM_PIN_Y7;
+    config.pin_d6 = CAM_PIN_Y8;
+    config.pin_d7 = CAM_PIN_Y9;
+    config.pin_xclk = CAM_PIN_XCLK;
+    config.pin_pclk = CAM_PIN_PCLK;
+    config.pin_vsync = CAM_PIN_VSYNC;
+    config.pin_href = CAM_PIN_HREF;
+    config.pin_sccb_sda = CAM_PIN_SIOD;
+    config.pin_sccb_scl = CAM_PIN_SIOC;
+    config.pin_pwdn = CAM_PIN_PWDN;
+    config.pin_reset = CAM_PIN_RESET;
+    config.xclk_freq_hz = 20000000;
+    config.pixel_format = PIXFORMAT_JPEG;
 
-    if (!hasStableX || abs(latestRawX - lastStableX) >= DEADBAND_MM) {
-        lastStableX = latestRawX;
-        hasStableX = true;
+    if (psramFound()) {
+        config.frame_size = FRAMESIZE_VGA; // 640x480
+        config.jpeg_quality = 14;
+        config.fb_count = 2;
+        config.fb_location = CAMERA_FB_IN_PSRAM;
+        config.grab_mode = CAMERA_GRAB_LATEST;
+    } else {
+        config.frame_size = FRAMESIZE_CIF; // 400x296 (fits safely in internal DRAM)
+        config.jpeg_quality = 15;
+        config.fb_count = 1;
+        config.fb_location = CAMERA_FB_IN_DRAM;
+        config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
     }
 
-    Serial.printf(
-        "[%s:%s] X=%d mm Y=%d mm Dist=%u mm Angle=%.1f deg -> target servo\n",
-        source,
-        eventName,
-        latestRawX,
-        latestRawY,
-        latestDistMm,
-        latestRadarAngleDeg
-    );
+    esp_err_t err = esp_camera_init(&config);
+    if (err != ESP_OK) {
+        Serial.printf("[Camera] Init failed: 0x%x\n", err);
+        return false;
+    }
+
+    sensor_t *s = esp_camera_sensor_get();
+    if (s && s->id.PID == OV3660_PID) {
+        s->set_vflip(s, 1);
+        s->set_brightness(s, 1);
+    }
+
+    Serial.printf("[Camera] Ready (%s)\n", psramFound() ? "PSRAM VGA" : "DRAM CIF");
+    return true;
 }
 
-void clearTarget(const char *reason) {
-    if (!hasStableX && lastAppliedAngle == 90) {
+void captureAndPublishPhoto(const CaptureRequest &req) {
+    if (!cameraReady) {
+        Serial.println("[Camera] Capture skipped: camera not initialized");
         return;
     }
-    hasStableX = false;
-    hasRadarAngle = false;
-    fixedFilteredAngle = 90 * SCALE;
-    if (lastAppliedAngle != 90) {
-        targetServo.write(90);
-        lastAppliedAngle = 90;
-    }
-    Serial.printf("%s: Servo centered at 90 deg.\n", reason);
-}
-
-void handleLocationJson(const char *msg, const char *source, bool checkTelemetryCount) {
-    char eventName[24] = "telemetry";
-    extractJsonString(msg, "event", eventName, sizeof(eventName));
-
-    if (strcmp(eventName, "cleared") == 0) {
-        clearTarget("Room cleared");
+    if (!mqttClient.connected()) {
+        Serial.println("[Camera] Capture skipped: MQTT disconnected");
         return;
     }
 
-    double xVal = 0.0, yVal = 0.0, distVal = 0.0, angleVal = 0.0, countVal = 0.0;
-    bool hasX = extractJsonNumber(msg, "x_mm", &xVal);
-    bool hasY = extractJsonNumber(msg, "y_mm", &yVal);
-    bool hasCount = extractJsonNumber(msg, "target_count", &countVal);
+    // Discard 1 stale frame so auto-exposure/white-balance is fresh
+    camera_fb_t *warmFb = esp_camera_fb_get();
+    if (warmFb) {
+        esp_camera_fb_return(warmFb);
+        delay(35);
+    }
 
-    if (checkTelemetryCount && (!hasCount || countVal <= 0)) {
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb || fb->len == 0) {
+        Serial.println("[Camera] Frame capture failed");
+        if (fb) {
+            esp_camera_fb_return(fb);
+        }
         return;
     }
-    if (!hasX || !hasY || yVal <= 0) {
+
+    size_t b64MaxLen = ((fb->len + 2) / 3) * 4 + 4;
+    size_t payloadMaxLen = b64MaxLen + 320;
+    if (payloadMaxLen >= MQTT_PACKET_BUF_BYTES) {
+        Serial.printf("[Camera] Frame too large (%u bytes JPEG) for MQTT buffer\n", static_cast<unsigned>(fb->len));
+        esp_camera_fb_return(fb);
         return;
     }
 
-    bool hasAngle = extractJsonNumber(msg, "angle_deg", &angleVal);
-    if (!hasAngle) {
-        angleVal = atan2f(static_cast<float>(xVal), static_cast<float>(yVal)) * (180.0f / PI);
-    }
-    bool hasDist = extractJsonNumber(msg, "distance_mm", &distVal);
-    if (!hasDist) {
-        distVal = hypotf(static_cast<float>(xVal), static_cast<float>(yVal));
+    char *payloadBuf = static_cast<char *>(malloc(payloadMaxLen));
+    if (!payloadBuf) {
+        Serial.println("[Camera] Out of memory allocating payload buffer");
+        esp_camera_fb_return(fb);
+        return;
     }
 
-    updateTargetFromRadar(
-        static_cast<int>(lround(xVal)),
-        static_cast<int>(lround(yVal)),
-        static_cast<uint16_t>(lround(distVal)),
-        static_cast<float>(angleVal),
-        true,
-        source,
-        eventName
+    int hdrLen = snprintf(
+        payloadBuf,
+        payloadMaxLen,
+        "{\"device_id\":\"%s\",\"event\":\"%s\",\"ts\":%lu,\"uptime_ms\":%lu,"
+        "\"target_count\":%d,\"x_mm\":%d,\"y_mm\":%d,\"distance_mm\":%u,\"angle_deg\":%.1f,"
+        "\"width\":%u,\"height\":%u,\"format\":\"jpeg\",\"image_b64\":\"",
+        RADAR_DEVICE_ID,
+        req.event,
+        currentEpochSec(),
+        millis(),
+        req.targetCount,
+        req.xMm,
+        req.yMm,
+        req.distMm,
+        req.angleDeg,
+        static_cast<unsigned>(fb->width),
+        static_cast<unsigned>(fb->height)
     );
+
+    if (hdrLen <= 0 || static_cast<size_t>(hdrLen) >= payloadMaxLen) {
+        free(payloadBuf);
+        esp_camera_fb_return(fb);
+        return;
+    }
+
+    size_t b64ActualLen = 0;
+    int rc = mbedtls_base64_encode(
+        reinterpret_cast<unsigned char *>(payloadBuf + hdrLen),
+        payloadMaxLen - static_cast<size_t>(hdrLen) - 4,
+        &b64ActualLen,
+        fb->buf,
+        fb->len
+    );
+
+    size_t jpegBytes = fb->len;
+    esp_camera_fb_return(fb);
+
+    if (rc != 0) {
+        Serial.printf("[Camera] Base64 encode failed: %d\n", rc);
+        free(payloadBuf);
+        return;
+    }
+
+    size_t totalLen = static_cast<size_t>(hdrLen) + b64ActualLen;
+    payloadBuf[totalLen++] = '"';
+    payloadBuf[totalLen++] = '}';
+    payloadBuf[totalLen] = '\0';
+
+    // Publish with retain=true so closed PWAs receive the latest photo when opened from a notification
+    bool published = mqttClient.publish(TOPIC_PHOTO, reinterpret_cast<const uint8_t *>(payloadBuf), totalLen, true);
+    free(payloadBuf);
+
+    if (published) {
+        photosSent++;
+        Serial.printf("[Photo] Published %u B JPEG (%u B payload, event=%s)\n",
+                      static_cast<unsigned>(jpegBytes),
+                      static_cast<unsigned>(totalLen),
+                      req.event);
+    } else {
+        Serial.printf("[Photo] MQTT publish failed (len=%u)\n", static_cast<unsigned>(totalLen));
+    }
 }
 
 void onMqttMessage(char *topic, byte *payload, unsigned int length) {
-    char msg[1280];
+    char msg[512];
     size_t copyLen = min<size_t>(length, sizeof(msg) - 1);
     memcpy(msg, payload, copyLen);
     msg[copyLen] = '\0';
 
-    bool isEventTopic = (strcmp(topic, TOPIC_EVENT) == 0);
-    bool isTelemetryTopic = (strcmp(topic, TOPIC_TELEMETRY) == 0);
-    if (!isEventTopic && !(FOLLOW_LIVE_TELEMETRY && isTelemetryTopic)) {
-        return;
-    }
-
-    mqttRxCount++;
-    handleLocationJson(msg, "MQTT", isTelemetryTopic);
-}
-
-void sendUdpServoHello() {
-    if (!udpListening || WiFi.status() != WL_CONNECTED) {
-        return;
-    }
-    uint32_t ip = static_cast<uint32_t>(WiFi.localIP());
-    uint32_t mask = static_cast<uint32_t>(WiFi.subnetMask());
-    if (ip == 0 || mask == 0) {
-        return;
-    }
-    IPAddress bcast(ip | ~mask);
-    char hello[64];
-    int len = snprintf(hello, sizeof(hello), "{\"servo_hello\":\"%s\"}", RADAR_DEVICE_ID);
-    if (len > 0 && localUdp.beginPacket(bcast, LOCAL_TRACK_PORT)) {
-        localUdp.write(reinterpret_cast<const uint8_t *>(hello), static_cast<size_t>(len));
-        localUdp.endPacket();
-    }
-}
-
-void readLocalUdp() {
-    if (!udpListening) {
-        return;
-    }
-    int packetSize = localUdp.parsePacket();
-    while (packetSize > 0) {
-        char msg[256];
-        int len = localUdp.read(msg, sizeof(msg) - 1);
-        if (len > 0) {
-            msg[len] = '\0';
-            if (strstr(msg, "\"" RADAR_DEVICE_ID "\"") != nullptr && strstr(msg, "\"servo_hello\"") == nullptr) {
-                udpRxCount++;
-                handleLocationJson(msg, "UDP", true);
-            }
+    if (strcmp(topic, TOPIC_CMD) == 0) {
+        if (strstr(msg, "\"snap\"") != nullptr) {
+            pendingCapture.pending = true;
+            strncpy(pendingCapture.event, "manual", sizeof(pendingCapture.event) - 1);
+            pendingCapture.event[sizeof(pendingCapture.event) - 1] = '\0';
+            pendingCapture.targetCount = lastKnownCount;
+            pendingCapture.xMm = 0;
+            pendingCapture.yMm = 0;
+            pendingCapture.distMm = 0;
+            pendingCapture.angleDeg = 0.0f;
+            Serial.println("[CMD] Manual photo snapshot requested");
         }
-        packetSize = localUdp.parsePacket();
+        return;
     }
+
+    if (strcmp(topic, TOPIC_EVENT) != 0) {
+        return;
+    }
+
+    char eventName[24] = "";
+    if (!extractJsonString(msg, "event", eventName, sizeof(eventName))) {
+        return;
+    }
+
+    if (strcmp(eventName, "cleared") == 0) {
+        lastKnownCount = 0;
+        return;
+    }
+
+    double countVal = 1.0, xVal = 0.0, yVal = 0.0, distVal = 0.0, angleVal = 0.0;
+    extractJsonNumber(msg, "target_count", &countVal);
+    extractJsonNumber(msg, "x_mm", &xVal);
+    extractJsonNumber(msg, "y_mm", &yVal);
+    extractJsonNumber(msg, "distance_mm", &distVal);
+    extractJsonNumber(msg, "angle_deg", &angleVal);
+
+    int count = static_cast<int>(countVal);
+    bool isArrival = (strcmp(eventName, "entered") == 0) ||
+                     (strcmp(eventName, "count_changed") == 0 && count > lastKnownCount);
+    lastKnownCount = count;
+
+    if (!isArrival) {
+        return;
+    }
+
+    unsigned long now = millis();
+    if (lastCaptureMs != 0 && (now - lastCaptureMs < CAPTURE_COOLDOWN_MS)) {
+        Serial.printf("[Event] %s ignored (capture cooldown)\n", eventName);
+        return;
+    }
+
+    pendingCapture.pending = true;
+    strncpy(pendingCapture.event, eventName, sizeof(pendingCapture.event) - 1);
+    pendingCapture.event[sizeof(pendingCapture.event) - 1] = '\0';
+    pendingCapture.targetCount = count;
+    pendingCapture.xMm = static_cast<int>(lround(xVal));
+    pendingCapture.yMm = static_cast<int>(lround(yVal));
+    pendingCapture.distMm = static_cast<uint16_t>(lround(distVal));
+    pendingCapture.angleDeg = static_cast<float>(angleVal);
+    Serial.printf("[Event] %s (count=%d, dist=%u mm) -> queued camera snapshot\n",
+                  eventName, count, pendingCapture.distMm);
 }
 
 void ensureWifiAndMqtt(unsigned long now) {
     if (WiFi.status() != WL_CONNECTED) {
-        udpListening = false;
         if (lastWifiAttempt == 0 || (now - lastWifiAttempt >= WIFI_RETRY_MS)) {
             lastWifiAttempt = now;
             Serial.printf("[WiFi] Connecting to %s...\n", WIFI_SSID);
@@ -250,29 +341,15 @@ void ensureWifiAndMqtt(unsigned long now) {
         return;
     }
 
-    if (!udpListening) {
-        if (localUdp.begin(LOCAL_TRACK_PORT)) {
-            udpListening = true;
-            Serial.printf("[UDP] Listening for %s on port %u\n", RADAR_DEVICE_ID, LOCAL_TRACK_PORT);
-            sendUdpServoHello();
-            lastUdpHelloMs = now;
-        }
-    } else if (now - lastUdpHelloMs >= 5000) {
-        lastUdpHelloMs = now;
-        sendUdpServoHello();
-    }
-
     if (!mqttClient.connected()) {
         if (lastMqttAttempt == 0 || (now - lastMqttAttempt >= MQTT_RETRY_MS)) {
             lastMqttAttempt = now;
-            String clientId = String("monitorx-servo-") + String(random(0xffff), HEX);
+            String clientId = String("monitorx-cam-") + String(random(0xffff), HEX);
             Serial.printf("[MQTT] Connecting to %s:%u...\n", MQTT_HOST, MQTT_PORT);
             if (mqttClient.connect(clientId.c_str(), MQTT_USER, MQTT_PASS)) {
                 mqttClient.subscribe(TOPIC_EVENT);
-                if (FOLLOW_LIVE_TELEMETRY) {
-                    mqttClient.subscribe(TOPIC_TELEMETRY);
-                }
-                Serial.printf("[MQTT] Subscribed to %s\n", TOPIC_EVENT);
+                mqttClient.subscribe(TOPIC_CMD);
+                Serial.printf("[MQTT] Subscribed to %s & %s\n", TOPIC_EVENT, TOPIC_CMD);
             } else {
                 Serial.printf("[MQTT] Connect failed, rc=%d\n", mqttClient.state());
             }
@@ -287,22 +364,7 @@ void setup() {
     Serial.begin(115200);
     delay(1500);
 
-    // Allocate timer and attach servo
-    ESP32PWM::allocateTimer(0);
-    targetServo.setPeriodHertz(50);
-    targetServo.attach(SERVO_PIN, 500, 2400);
-
-    // Turn servo on switch-on to confirm power and signal connections
-    Serial.printf("Servo startup sweep on GPIO %d...\n", SERVO_PIN);
-    targetServo.write(90);
-    delay(400);
-    targetServo.write(45);
-    delay(500);
-    targetServo.write(135);
-    delay(600);
-    targetServo.write(90);
-    lastAppliedAngle = 90;
-    lastValidTargetTime = millis();
+    cameraReady = initCamera();
 
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
@@ -315,65 +377,38 @@ void setup() {
     Serial.println();
     if (WiFi.status() == WL_CONNECTED) {
         Serial.printf("[WiFi] Connected IP: %s\n", WiFi.localIP().toString().c_str());
+        configTime(0, 0, "pool.ntp.org", "time.nist.gov");
     }
 
     tlsClient.setInsecure();
     mqttClient.setServer(MQTT_HOST, MQTT_PORT);
-    mqttClient.setBufferSize(1536);
+    mqttClient.setBufferSize(MQTT_PACKET_BUF_BYTES);
     mqttClient.setCallback(onMqttMessage);
 
-    Serial.println("System Initialized: ESP32-S3 Servo Tracker (UDP + MQTT + Serial test) Active");
+    Serial.println("System Initialized: ESP32-S3-CAM Event Snapshot Publisher Active");
 }
 
 void loop() {
     unsigned long now = millis();
-
     ensureWifiAndMqtt(now);
-    readLocalUdp();
 
-    // Optional manual X test over Serial (e.g. type -1500 or 1500)
-    if (Serial.available() > 0) {
-        int detectedX = constrain(Serial.parseInt(), MIN_X_MM, MAX_X_MM);
-        while (Serial.available() > 0 && (Serial.peek() == '\n' || Serial.peek() == '\r')) {
-            Serial.read();
-        }
-        updateTargetFromRadar(detectedX, 0, 0, 0.0f, false, "Serial", "manual");
+    if (pendingCapture.pending) {
+        CaptureRequest req = pendingCapture;
+        pendingCapture.pending = false;
+        lastCaptureMs = now;
+        captureAndPublishPhoto(req);
     }
 
-    if (hasStableX) {
-        int rawTargetAngle = hasRadarAngle
-            ? static_cast<int>(lroundf(INVERT_SERVO ? (90.0f + latestRadarAngleDeg) : (90.0f - latestRadarAngleDeg)))
-            : map(lastStableX, MIN_X_MM, MAX_X_MM, INVERT_SERVO ? 0 : 180, INVERT_SERVO ? 180 : 0);
-        int mappedAngle = constrain(rawTargetAngle + SERVO_OFFSET_DEG, 0, 180);
-        int smoothedAngle = constrain(smoothAngleFixed(mappedAngle), 0, 180);
-
-        if (now - lastServoUpdate >= SERVO_INTERVAL_MS) {
-            lastServoUpdate = now;
-            if (smoothedAngle != lastAppliedAngle) {
-                targetServo.write(smoothedAngle);
-                lastAppliedAngle = smoothedAngle;
-            }
-        }
-
-        if (now - lastLogTime >= LOG_INTERVAL_MS) {
-            lastLogTime = now;
-            Serial.printf("Raw X: %d mm | Stable X: %d mm | Servo Angle: %d\n",
-                          latestRawX, lastStableX, lastAppliedAngle);
-        }
-
-        if (RETURN_CENTER_MS > 0 && (now - lastValidTargetTime >= RETURN_CENTER_MS)) {
-            clearTarget("No target timeout");
-        }
-    } else if (now - lastNoTargetMsg >= NO_TARGET_LOG_MS) {
-        lastNoTargetMsg = now;
+    if (now - lastStatusLogMs >= STATUS_LOG_MS) {
+        lastStatusLogMs = now;
         Serial.printf(
-            "Waiting for target... (WiFi=%s IP=%s MQTT=%s UDP_rx=%lu MQTT_rx=%lu Angle=%d)\n",
+            "[Status] Camera=%s WiFi=%s MQTT=%s PhotosSent=%lu\n",
+            cameraReady ? "OK" : "ERR",
             WiFi.status() == WL_CONNECTED ? "OK" : "DOWN",
-            WiFi.localIP().toString().c_str(),
             mqttClient.connected() ? "OK" : "DOWN",
-            udpRxCount,
-            mqttRxCount,
-            lastAppliedAngle
+            photosSent
         );
     }
+
+    delay(15);
 }
