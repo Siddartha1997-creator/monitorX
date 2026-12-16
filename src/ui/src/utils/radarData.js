@@ -378,12 +378,12 @@ export function clearSavedPhotos() {
   }
 }
 
-export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onPhoto, onStatus, onError }) {
+export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onPhoto, onLiveFrame, onStatus, onError }) {
   if (!cfg.mqttUrl?.trim() || !cfg.mqttUser?.trim() || !cfg.mqttPass) {
     onError?.(
       new Error("Enter MQTT username, password & broker URL in Settings")
     );
-    return { syncHistory: () => {}, snapPhoto: () => {}, disconnect: () => {} };
+    return { syncHistory: () => {}, snapPhoto: () => {}, setCamLive: () => {}, disconnect: () => {} };
   }
 
   const deviceId = (cfg.mqttDeviceId || "radar_1").trim();
@@ -392,6 +392,8 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onPh
   const topicHistory = `monitorx/${deviceId}/history`;
   const topicEvent = `monitorx/${deviceId}/event`;
   const topicPhoto = `monitorx/${deviceId}/photo`;
+  const topicCamLive = `monitorx/${deviceId}/cam_live`;
+  let camLiveDesired = false;
 
   let wsUrl = cfg.mqttUrl.trim();
   if (!wsUrl.startsWith("wss://") && !wsUrl.startsWith("ws://")) {
@@ -414,13 +416,16 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onPh
 
   client.on("connect", () => {
     onStatus?.(true);
-    client.subscribe([topicTelemetry, topicHistory, topicEvent, topicPhoto], (err) => {
+    client.subscribe([topicTelemetry, topicHistory, topicEvent, topicPhoto, topicCamLive], (err) => {
       if (err) {
         onError?.(err);
         return;
       }
       if (document.visibilityState === "visible") {
         sendCmd({ action: "ping", stream: true });
+        if (camLiveDesired) {
+          sendCmd({ action: "cam_ping", cam_stream: true });
+        }
       }
     });
   });
@@ -444,6 +449,11 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onPh
         if (photo) {
           onPhoto?.(photo);
         }
+      } else if (topic === topicCamLive) {
+        const frame = normalizePhotoMessage(parsed, deviceId);
+        if (frame) {
+          onLiveFrame?.(frame);
+        }
       }
     } catch {
       // Ignore malformed JSON frames
@@ -462,14 +472,23 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onPh
   const leaseTimer = setInterval(() => {
     if (document.visibilityState === "visible") {
       sendCmd({ action: "ping", stream: true });
+      if (camLiveDesired) {
+        sendCmd({ action: "cam_ping", cam_stream: true });
+      }
     }
-  }, 15000);
+  }, 10000);
 
   const onVisibility = () => {
     if (document.visibilityState === "visible") {
       sendCmd({ action: "ping", stream: true });
+      if (camLiveDesired) {
+        sendCmd({ action: "cam_ping", cam_stream: true });
+      }
     } else {
       sendCmd({ action: "stop", stream: false });
+      if (camLiveDesired) {
+        sendCmd({ action: "cam_stop", cam_stream: false });
+      }
     }
   };
   document.addEventListener("visibilitychange", onVisibility);
@@ -477,10 +496,23 @@ export function connectHiveMqStream(cfg, { onTelemetry, onHistory, onEvent, onPh
   return {
     syncHistory: () => sendCmd({ action: "sync_history" }),
     snapPhoto: () => sendCmd({ action: "snap" }),
+    setCamLive: (enabled) => {
+      camLiveDesired = Boolean(enabled);
+      if (camLiveDesired) {
+        if (document.visibilityState === "visible") {
+          sendCmd({ action: "cam_ping", cam_stream: true });
+        }
+      } else {
+        sendCmd({ action: "cam_stop", cam_stream: false });
+      }
+    },
     disconnect: () => {
       clearInterval(leaseTimer);
       document.removeEventListener("visibilitychange", onVisibility);
       sendCmd({ action: "stop", stream: false });
+      if (camLiveDesired) {
+        sendCmd({ action: "cam_stop", cam_stream: false });
+      }
       client.end(true);
     }
   };

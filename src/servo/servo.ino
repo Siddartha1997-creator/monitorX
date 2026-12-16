@@ -14,6 +14,7 @@
 constexpr char TOPIC_EVENT[] = "monitorx/" RADAR_DEVICE_ID "/event";
 constexpr char TOPIC_CMD[] = "monitorx/" RADAR_DEVICE_ID "/cmd";
 constexpr char TOPIC_PHOTO[] = "monitorx/" RADAR_DEVICE_ID "/photo";
+constexpr char TOPIC_CAM_LIVE[] = "monitorx/" RADAR_DEVICE_ID "/cam_live";
 
 // Standard ESP32-S3-WROOM-1 CAM (Freenove / ESP32-S3-EYE OV2640/OV3660) pinout
 constexpr int CAM_PIN_PWDN = -1;
@@ -36,6 +37,8 @@ constexpr int CAM_PIN_PCLK = 13;
 constexpr unsigned long WIFI_RETRY_MS = 15000;
 constexpr unsigned long MQTT_RETRY_MS = 5000;
 constexpr unsigned long CAPTURE_COOLDOWN_MS = 8000;
+constexpr unsigned long CAM_STREAM_LEASE_MS = 25000;
+constexpr unsigned long LIVE_CAM_INTERVAL_MS = 500; // ~2 FPS while Live tab is open
 constexpr unsigned long STATUS_LOG_MS = 5000;
 constexpr size_t MQTT_PACKET_BUF_BYTES = 49152; // Supports ~34 KB JPEG base64 payload
 
@@ -57,10 +60,27 @@ struct CaptureRequest {
 
 CaptureRequest pendingCapture{};
 unsigned long lastCaptureMs = 0;
+unsigned long camStreamActiveUntilMs = 0;
+unsigned long lastLiveCamMs = 0;
 unsigned long lastWifiAttempt = 0;
 unsigned long lastMqttAttempt = 0;
 unsigned long lastStatusLogMs = 0;
 unsigned long photosSent = 0;
+framesize_t activeFrameSize = FRAMESIZE_CIF;
+
+bool isCamStreamActive(unsigned long now) {
+    return camStreamActiveUntilMs != 0 && static_cast<long>(camStreamActiveUntilMs - now) > 0;
+}
+
+void ensureFrameSize(framesize_t targetSize) {
+    if (!cameraReady || activeFrameSize == targetSize) {
+        return;
+    }
+    sensor_t *s = esp_camera_sensor_get();
+    if (s && s->set_framesize(s, targetSize) == 0) {
+        activeFrameSize = targetSize;
+    }
+}
 
 unsigned long currentEpochSec() {
     time_t nowSec = time(nullptr);
@@ -129,13 +149,15 @@ bool initCamera() {
     config.pixel_format = PIXFORMAT_JPEG;
 
     if (psramFound()) {
-        config.frame_size = FRAMESIZE_VGA; // 640x480
+        activeFrameSize = FRAMESIZE_VGA; // 640x480
+        config.frame_size = activeFrameSize;
         config.jpeg_quality = 14;
         config.fb_count = 2;
         config.fb_location = CAMERA_FB_IN_PSRAM;
         config.grab_mode = CAMERA_GRAB_LATEST;
     } else {
-        config.frame_size = FRAMESIZE_CIF; // 400x296 (fits safely in internal DRAM)
+        activeFrameSize = FRAMESIZE_CIF; // 400x296 (fits safely in internal DRAM)
+        config.frame_size = activeFrameSize;
         config.jpeg_quality = 15;
         config.fb_count = 1;
         config.fb_location = CAMERA_FB_IN_DRAM;
@@ -158,7 +180,12 @@ bool initCamera() {
     return true;
 }
 
-void captureAndPublishPhoto(const CaptureRequest &req) {
+void captureAndPublishToTopic(
+    const char *topic,
+    bool retainMsg,
+    bool discardStaleFrame,
+    const CaptureRequest &req
+) {
     if (!cameraReady) {
         Serial.println("[Camera] Capture skipped: camera not initialized");
         return;
@@ -168,11 +195,12 @@ void captureAndPublishPhoto(const CaptureRequest &req) {
         return;
     }
 
-    // Discard 1 stale frame so auto-exposure/white-balance is fresh
-    camera_fb_t *warmFb = esp_camera_fb_get();
-    if (warmFb) {
-        esp_camera_fb_return(warmFb);
-        delay(35);
+    if (discardStaleFrame) {
+        camera_fb_t *warmFb = esp_camera_fb_get();
+        if (warmFb) {
+            esp_camera_fb_return(warmFb);
+            delay(35);
+        }
     }
 
     camera_fb_t *fb = esp_camera_fb_get();
@@ -247,18 +275,17 @@ void captureAndPublishPhoto(const CaptureRequest &req) {
     payloadBuf[totalLen++] = '}';
     payloadBuf[totalLen] = '\0';
 
-    // Publish with retain=true so closed PWAs receive the latest photo when opened from a notification
-    bool published = mqttClient.publish(TOPIC_PHOTO, reinterpret_cast<const uint8_t *>(payloadBuf), totalLen, true);
+    bool published = mqttClient.publish(topic, reinterpret_cast<const uint8_t *>(payloadBuf), totalLen, retainMsg);
     free(payloadBuf);
 
-    if (published) {
+    if (published && retainMsg) {
         photosSent++;
         Serial.printf("[Photo] Published %u B JPEG (%u B payload, event=%s)\n",
                       static_cast<unsigned>(jpegBytes),
                       static_cast<unsigned>(totalLen),
                       req.event);
-    } else {
-        Serial.printf("[Photo] MQTT publish failed (len=%u)\n", static_cast<unsigned>(totalLen));
+    } else if (!published) {
+        Serial.printf("[Camera] MQTT publish failed (topic=%s len=%u)\n", topic, static_cast<unsigned>(totalLen));
     }
 }
 
@@ -269,6 +296,21 @@ void onMqttMessage(char *topic, byte *payload, unsigned int length) {
     msg[copyLen] = '\0';
 
     if (strcmp(topic, TOPIC_CMD) == 0) {
+        unsigned long now = millis();
+        if (strstr(msg, "\"cam_stop\"") != nullptr || strstr(msg, "\"cam_stream\":false") != nullptr) {
+            camStreamActiveUntilMs = 0;
+            Serial.println("[Live] Camera live stream stopped by viewer");
+            return;
+        }
+        if (strstr(msg, "\"cam_ping\"") != nullptr || strstr(msg, "\"cam_stream\":true") != nullptr) {
+            bool wasStreaming = isCamStreamActive(now);
+            camStreamActiveUntilMs = now + CAM_STREAM_LEASE_MS;
+            if (!wasStreaming) {
+                Serial.println("[Live] Viewer opened Live tab -> starting on-demand camera stream");
+                lastLiveCamMs = 0;
+            }
+            return;
+        }
         if (strstr(msg, "\"snap\"") != nullptr) {
             pendingCapture.pending = true;
             strncpy(pendingCapture.event, "manual", sizeof(pendingCapture.event) - 1);
@@ -396,16 +438,24 @@ void loop() {
         CaptureRequest req = pendingCapture;
         pendingCapture.pending = false;
         lastCaptureMs = now;
-        captureAndPublishPhoto(req);
+        ensureFrameSize(psramFound() ? FRAMESIZE_VGA : FRAMESIZE_CIF);
+        captureAndPublishToTopic(TOPIC_PHOTO, true, true, req);
+    } else if (isCamStreamActive(now) && mqttClient.connected() &&
+               (lastLiveCamMs == 0 || (now - lastLiveCamMs >= LIVE_CAM_INTERVAL_MS))) {
+        lastLiveCamMs = now;
+        ensureFrameSize(FRAMESIZE_QVGA); // 320x240 keeps ~2 FPS crisp & light on bandwidth
+        CaptureRequest liveReq{false, "live", lastKnownCount, 0, 0, 0, 0.0f};
+        captureAndPublishToTopic(TOPIC_CAM_LIVE, false, false, liveReq);
     }
 
     if (now - lastStatusLogMs >= STATUS_LOG_MS) {
         lastStatusLogMs = now;
         Serial.printf(
-            "[Status] Camera=%s WiFi=%s MQTT=%s PhotosSent=%lu\n",
+            "[Status] Camera=%s WiFi=%s MQTT=%s Live=%s PhotosSent=%lu\n",
             cameraReady ? "OK" : "ERR",
             WiFi.status() == WL_CONNECTED ? "OK" : "DOWN",
             mqttClient.connected() ? "OK" : "DOWN",
+            isCamStreamActive(now) ? "ON" : "IDLE",
             photosSent
         );
     }

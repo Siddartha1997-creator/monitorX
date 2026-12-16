@@ -39,6 +39,8 @@ export default function App({ needRefresh, onUpdateSW }) {
   const [photos, setPhotos] = useState(loadSavedPhotos);
   const [selectedPhotoId, setSelectedPhotoId] = useState(null);
   const [unreadPhotos, setUnreadPhotos] = useState(0);
+  const [liveFrame, setLiveFrame] = useState(null);
+  const [liveFps, setLiveFps] = useState(0);
   const [maxRangeMm, setMaxRangeMm] = useState(6000);
   const [demoMode, setDemoMode] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(false);
@@ -65,6 +67,7 @@ export default function App({ needRefresh, onUpdateSW }) {
   const soundEnabledRef = useRef(soundEnabled);
   const alertsEnabledRef = useRef(alertsEnabled);
   const activeTabRef = useRef(activeTab);
+  const liveFrameTimestampsRef = useRef([]);
   const mqttCtrlRef = useRef(null);
 
   soundEnabledRef.current = soundEnabled;
@@ -167,6 +170,14 @@ export default function App({ needRefresh, onUpdateSW }) {
           });
           setSelectedPhotoId(photo.id);
         },
+        onLiveFrame: (frame) => {
+          const nowMs = Date.now();
+          const recent = liveFrameTimestampsRef.current.filter((t) => nowMs - t <= 3000);
+          recent.push(nowMs);
+          liveFrameTimestampsRef.current = recent;
+          setLiveFps(recent.length > 1 ? Number((recent.length / 3).toFixed(1)) : 1);
+          setLiveFrame(frame);
+        },
         onError: (err) => {
           setLastError(err?.message || "HiveMQ connection failed");
         }
@@ -252,6 +263,23 @@ export default function App({ needRefresh, onUpdateSW }) {
     window.addEventListener("beforeinstallprompt", onPrompt);
     return () => window.removeEventListener("beforeinstallprompt", onPrompt);
   }, []);
+
+  useEffect(() => {
+    if (demoMode || config.mode !== "mqtt" || !streamReady) {
+      return undefined;
+    }
+    const enableLive = activeTab === "live";
+    mqttCtrlRef.current?.setCamLive?.(enableLive);
+    if (!enableLive) {
+      liveFrameTimestampsRef.current = [];
+      setLiveFps(0);
+    }
+    return () => {
+      if (enableLive) {
+        mqttCtrlRef.current?.setCamLive?.(false);
+      }
+    };
+  }, [activeTab, demoMode, config.mode, streamReady]);
 
   useEffect(() => {
     const onWindowTab = (event) => {
@@ -554,9 +582,89 @@ export default function App({ needRefresh, onUpdateSW }) {
             </span>
           )}
         </button>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === "live" ? "active" : ""}`}
+          onClick={() => setActiveTab("live")}
+        >
+          <span>Live</span>
+          <span className={`tab-badge ${activeTab === "live" && liveFrame ? "unread" : ""}`}>
+            {activeTab === "live" ? (liveFrame ? `${liveFps} fps` : "ON") : "CAM"}
+          </span>
+        </button>
       </nav>
 
-      {activeTab === "photos" ? (
+      {activeTab === "live" ? (
+        <main className="photos-layout">
+          <section className="card photo-viewer-card">
+            <div className="panel-header">
+              <div>
+                <h2>Live Camera Stream</h2>
+                <span className="muted">
+                  On-demand ESP32-S3-CAM stream (stops automatically when you leave this tab)
+                </span>
+              </div>
+              <div className="photo-actions">
+                {liveFrame && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-accent"
+                    onClick={() => {
+                      const saved = { ...liveFrame, id: `live-save-${Date.now()}`, event: "manual" };
+                      setPhotos((prev) => {
+                        const next = [saved, ...prev].slice(0, 8);
+                        savePhotos(next);
+                        return next;
+                      });
+                      setSelectedPhotoId(saved.id);
+                      openPhotosTab();
+                    }}
+                  >
+                    Save to Photos
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {config.mode !== "mqtt" || demoMode ? (
+              <div className="photo-empty">
+                <p>Live camera requires HiveMQ On-Demand MQTT mode.</p>
+                <span className="muted">
+                  Switch out of Demo mode and select MQTT mode in Settings to stream.
+                </span>
+              </div>
+            ) : !liveFrame ? (
+              <div className="photo-empty">
+                <p>{streamReady ? "Starting camera stream..." : "Connecting to MQTT..."}</p>
+                <span className="muted">
+                  Sent wake-up lease to ESP32-S3-CAM (`monitorx/radar_1/cmd`). Streaming at ~2 FPS
+                  only while this Live tab is visible.
+                </span>
+              </div>
+            ) : (
+              <div className="photo-viewer">
+                <div className="photo-frame">
+                  <img
+                    src={liveFrame.dataUrl}
+                    alt="Live ESP32-S3-CAM feed"
+                    className="photo-img"
+                  />
+                </div>
+                <div className="photo-meta">
+                  <div>
+                    <strong>
+                      LIVE · {liveFrame.width}×{liveFrame.height} · ~{liveFps} FPS
+                    </strong>
+                    <div className="muted">
+                      Updated {formatAge(Date.parse(liveFrame.createdAt))} · Auto-pauses off-tab
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+        </main>
+      ) : activeTab === "photos" ? (
         <main className="photos-layout">
           <section className="card photo-viewer-card">
             <div className="panel-header">
