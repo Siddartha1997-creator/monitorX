@@ -1,5 +1,4 @@
 #include <Arduino.h>
-#include <ESP32Servo.h>
 #include <PubSubClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -20,8 +19,11 @@ constexpr uint16_t LOCAL_TRACK_PORT = 4210;
 // Local LAN UDP (port 4210) continuously tracks 24/7 even with 0 UI viewers and 0 MQTT cost.
 constexpr bool FOLLOW_LIVE_TELEMETRY = false;
 
-// Servo hardware configuration (GPIO 21 is safe on most ESP32-S3-CAM boards; avoid camera & strapping pins)
+// Servo hardware configuration (verify this matches the GPIO pin your signal wire is plugged into)
 constexpr int SERVO_PIN = 21;
+constexpr int SERVO_LEDC_CHANNEL = 0;
+constexpr int SERVO_LEDC_FREQ_HZ = 50;
+constexpr int SERVO_LEDC_BITS = 14; // ESP32-S3 supports up to 14-bit LEDC
 constexpr int SERVO_MIN_US = 500;
 constexpr int SERVO_MAX_US = 2400;
 constexpr int SERVO_MIN_DEG = 15;
@@ -55,7 +57,6 @@ struct SubjectLocation {
 WiFiClientSecure tlsClient;
 PubSubClient mqttClient(tlsClient);
 WiFiUDP localUdp;
-Servo camServo;
 bool udpListening = false;
 
 SubjectLocation latestLocation{};
@@ -115,11 +116,30 @@ int radarAngleToServoDeg(float radarAngleDeg) {
     return clamped;
 }
 
+void writeServoDeg(int deg) {
+    deg = constrain(deg, 0, 180);
+    int pulseUs = map(deg, 0, 180, SERVO_MIN_US, SERVO_MAX_US);
+    uint32_t maxDuty = (1UL << SERVO_LEDC_BITS);
+    uint32_t duty = static_cast<uint32_t>((static_cast<uint64_t>(pulseUs) * maxDuty) / 20000ULL);
+    ledcWrite(SERVO_LEDC_CHANNEL, duty);
+}
+
 void attachServoIfNeeded() {
     if (!servoAttached) {
-        camServo.setPeriodHertz(50);
-        camServo.attach(SERVO_PIN, SERVO_MIN_US, SERVO_MAX_US);
-        servoAttached = true;
+        double actualFreq = ledcSetup(SERVO_LEDC_CHANNEL, SERVO_LEDC_FREQ_HZ, SERVO_LEDC_BITS);
+        ledcAttachPin(SERVO_PIN, SERVO_LEDC_CHANNEL);
+        servoAttached = (actualFreq > 0.0);
+        if (!servoAttached) {
+            Serial.printf("[Servo] ERROR: ledcSetup failed on GPIO %d\n", SERVO_PIN);
+        }
+    }
+}
+
+void detachServo() {
+    if (servoAttached) {
+        ledcWrite(SERVO_LEDC_CHANNEL, 0);
+        ledcDetachPin(SERVO_PIN);
+        servoAttached = false;
     }
 }
 
@@ -149,7 +169,7 @@ void updateServoMotion(unsigned long now) {
         } else {
             currentServoDeg = max(currentServoDeg - SLEW_STEP_DEG, targetServoDeg);
         }
-        camServo.write(currentServoDeg);
+        writeServoDeg(currentServoDeg);
         lastServoMoveMs = now;
 
         if (currentServoDeg == targetServoDeg) {
@@ -158,8 +178,7 @@ void updateServoMotion(unsigned long now) {
     }
 
     if (servoAttached && currentServoDeg == targetServoDeg && (now - lastServoMoveMs >= DETACH_IDLE_MS)) {
-        camServo.detach();
-        servoAttached = false;
+        detachServo();
     }
 }
 
@@ -305,19 +324,17 @@ void setup() {
     delay(1200); // Wait for ESP32-S3 USB CDC Serial Monitor to attach
 
     // Boot connection check: center -> -30 deg -> +30 deg -> center, then detach
-    ESP32PWM::allocateTimer(0);
     attachServoIfNeeded();
-    Serial.printf("[Servo] Boot self-test on GPIO %d (attached=%s)...\n", SERVO_PIN, camServo.attached() ? "yes" : "no");
-    camServo.write(SERVO_CENTER_DEG);
+    Serial.printf("[Servo] Boot self-test on GPIO %d (attached=%s)...\n", SERVO_PIN, servoAttached ? "yes" : "no");
+    writeServoDeg(SERVO_CENTER_DEG);
     delay(450);
-    camServo.write(constrain(SERVO_CENTER_DEG - 30, SERVO_MIN_DEG, SERVO_MAX_DEG));
+    writeServoDeg(constrain(SERVO_CENTER_DEG - 30, SERVO_MIN_DEG, SERVO_MAX_DEG));
     delay(450);
-    camServo.write(constrain(SERVO_CENTER_DEG + 30, SERVO_MIN_DEG, SERVO_MAX_DEG));
+    writeServoDeg(constrain(SERVO_CENTER_DEG + 30, SERVO_MIN_DEG, SERVO_MAX_DEG));
     delay(550);
-    camServo.write(SERVO_CENTER_DEG);
+    writeServoDeg(SERVO_CENTER_DEG);
     delay(450);
-    camServo.detach();
-    servoAttached = false;
+    detachServo();
     Serial.println("[Servo] Boot self-test complete (centered at 90 deg)");
 
     WiFi.mode(WIFI_STA);
