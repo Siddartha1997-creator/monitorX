@@ -178,10 +178,10 @@ export default function App({ needRefresh, onUpdateSW }) {
         },
         onLiveFrame: (frame) => {
           const nowMs = Date.now();
-          const recent = liveFrameTimestampsRef.current.filter((t) => nowMs - t <= 3000);
+          const recent = liveFrameTimestampsRef.current.filter((t) => nowMs - t <= 2000);
           recent.push(nowMs);
           liveFrameTimestampsRef.current = recent;
-          setLiveFps(recent.length > 1 ? Number((recent.length / 3).toFixed(1)) : 1);
+          setLiveFps(recent.length > 1 ? Number((recent.length / 2).toFixed(1)) : 1);
           setLiveFrame(frame);
         },
         onError: (err) => {
@@ -525,6 +525,19 @@ export default function App({ needRefresh, onUpdateSW }) {
               Install App
             </button>
           )}
+          <button
+            type="button"
+            className={`btn btn-ghost btn-live ${activeTab === "live" && !livePaused ? "active" : ""}`}
+            onClick={() => {
+              if (activeTab === "live") {
+                setActiveTab("radar");
+              } else {
+                openLiveTab();
+              }
+            }}
+          >
+            {activeTab === "live" && !livePaused ? "Live: On" : "Live Cam"}
+          </button>
           <button type="button" className="btn btn-ghost" onClick={() => setSettingsOpen(true)}>
             Settings
           </button>
@@ -667,8 +680,8 @@ export default function App({ needRefresh, onUpdateSW }) {
               <div className="photo-empty">
                 <p>{streamReady ? "Starting camera stream..." : "Connecting to MQTT..."}</p>
                 <span className="muted">
-                  Sent wake-up lease to ESP32-S3-CAM (`monitorx/radar_1/cmd`). Streaming at ~2 FPS
-                  only while this Live tab is visible.
+                  Sent wake-up lease to ESP32-S3-CAM (`monitorx/radar_1/cmd`). Streaming live on
+                  demand only while this Live tab is visible.
                 </span>
               </div>
             ) : (

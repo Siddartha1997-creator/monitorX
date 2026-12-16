@@ -39,7 +39,7 @@ constexpr unsigned long WIFI_RETRY_MS = 15000;
 constexpr unsigned long MQTT_RETRY_MS = 5000;
 constexpr unsigned long CAPTURE_COOLDOWN_MS = 8000;
 constexpr unsigned long CAM_STREAM_LEASE_MS = 25000;
-constexpr unsigned long LIVE_CAM_INTERVAL_MS = 500; // ~2 FPS while Live tab is open
+constexpr unsigned long LIVE_CAM_INTERVAL_MS = 125; // Up to ~6-8 FPS while Live tab is open
 constexpr unsigned long STATUS_LOG_MS = 5000;
 constexpr uint16_t MQTT_PACKET_BUF_BYTES = 65535; // Max PubSubClient uint16_t buffer (~48.8 KB JPEG base64)
 
@@ -231,7 +231,8 @@ void captureAndPublishToTopic(
     uint16_t frameH = fb->height;
 
     if (fb->format != PIXFORMAT_JPEG) {
-        if (!frame2jpg(fb, 80, &swJpgBuf, &jpgLen) || !swJpgBuf || jpgLen == 0) {
+        uint8_t swQuality = retainMsg ? 82 : 62;
+        if (!frame2jpg(fb, swQuality, &swJpgBuf, &jpgLen) || !swJpgBuf || jpgLen == 0) {
             Serial.println("[Camera] Software JPEG conversion failed");
             if (swJpgBuf) {
                 free(swJpgBuf);
@@ -548,5 +549,5 @@ void loop() {
         );
     }
 
-    delay(15);
+    delay(isCamStreamActive(now) ? 2 : 15);
 }

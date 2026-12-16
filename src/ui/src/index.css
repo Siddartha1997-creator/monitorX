@@ -602,6 +602,22 @@ body {
     padding: 8px 10px;
   }
 
+  .actions .btn-live {
+    grid-column: span 2;
+  }
+
+  .tab-bar {
+    gap: 5px;
+    padding: 4px;
+  }
+
+  .tab-btn {
+    padding: 8px 6px;
+    font-size: 0.8rem;
+    gap: 5px;
+    min-height: 38px;
+  }
+
   .modal-backdrop {
     align-items: flex-end;
     padding: 0;
