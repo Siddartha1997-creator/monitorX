@@ -304,13 +304,21 @@ void setup() {
     Serial.begin(115200);
     delay(200);
 
-    // Center servo briefly at boot, then detach to save holding current
+    // Boot connection check: center -> -20 deg -> +20 deg -> center, then detach
     ESP32PWM::allocateTimer(0);
     attachServoIfNeeded();
+    Serial.println("[Servo] Boot self-test...");
     camServo.write(SERVO_CENTER_DEG);
-    delay(350);
+    delay(250);
+    camServo.write(constrain(SERVO_CENTER_DEG - 20, SERVO_MIN_DEG, SERVO_MAX_DEG));
+    delay(280);
+    camServo.write(constrain(SERVO_CENTER_DEG + 20, SERVO_MIN_DEG, SERVO_MAX_DEG));
+    delay(320);
+    camServo.write(SERVO_CENTER_DEG);
+    delay(280);
     camServo.detach();
     servoAttached = false;
+    Serial.println("[Servo] Boot self-test complete (centered at 90 deg)");
 
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
