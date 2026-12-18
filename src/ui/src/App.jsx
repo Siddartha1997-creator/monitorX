@@ -409,7 +409,7 @@ export default function App({ needRefresh, onUpdateSW }) {
       perm = await Notification.requestPermission();
     }
     if (perm === "granted") {
-      const pushRes = await subscribeWebPush(config);
+      const pushRes = await subscribeWebPush(config, { forceResubscribe: true });
       if (pushRes.ok) {
         setAlertBanner({
           title: "Background Push Enabled",

@@ -35,19 +35,8 @@ self.addEventListener("push", (event) => {
     data: { url: data.url || "./?tab=photos" }
   };
 
-  event.waitUntil(
-    self.clients
-      .matchAll({ type: "window", includeUncontrolled: true })
-      .then((clients) => {
-        const hasVisibleClient = clients.some(
-          (client) => client.visibilityState === "visible"
-        );
-        if (hasVisibleClient) {
-          return undefined;
-        }
-        return self.registration.showNotification(title, options);
-      })
-  );
+  // Always show a visible notification on push (required by iOS APNs userVisibleOnly)
+  event.waitUntil(self.registration.showNotification(title, options));
 });
 
 self.addEventListener("notificationclick", (event) => {

@@ -550,7 +550,17 @@ function urlBase64ToUint8Array(base64String) {
   return outputArray;
 }
 
-export async function subscribeWebPush(cfg) {
+function keysEqual(a, b) {
+  if (!a || !b || a.byteLength !== b.byteLength) return false;
+  const va = new Uint8Array(a);
+  const vb = new Uint8Array(b);
+  for (let i = 0; i < va.length; i++) {
+    if (va[i] !== vb[i]) return false;
+  }
+  return true;
+}
+
+export async function subscribeWebPush(cfg, { forceResubscribe = false } = {}) {
   if (
     typeof window === "undefined" ||
     !("serviceWorker" in navigator) ||
@@ -574,12 +584,17 @@ export async function subscribeWebPush(cfg) {
       };
     }
 
+    const appServerKey = urlBase64ToUint8Array(keyData.publicKey);
     const reg = await navigator.serviceWorker.ready;
     let sub = await reg.pushManager.getSubscription();
+    if (sub && (forceResubscribe || !keysEqual(sub.options?.applicationServerKey, appServerKey.buffer))) {
+      await sub.unsubscribe().catch(() => {});
+      sub = null;
+    }
     if (!sub) {
       sub = await reg.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(keyData.publicKey)
+        applicationServerKey: appServerKey
       });
     }
 

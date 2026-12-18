@@ -55,6 +55,7 @@ constexpr float ANGLE_CHANGE_THRESHOLD_DEG = 15.0f;
 constexpr int COUNT_DEBOUNCE_READS = 2;
 constexpr unsigned long EVENT_NOTIFY_COOLDOWN_MS = 8000;
 constexpr unsigned long PUSH_NOTIFY_COOLDOWN_MS = 15000;
+constexpr uint16_t NOTIFY_MAX_DIST_MM = 2000; // Notify only when a person is < 2 meters away
 constexpr uint16_t LOCAL_TRACK_PORT = 4210;
 constexpr unsigned long LOCAL_TRACK_MS = 250;
 
@@ -114,6 +115,9 @@ unsigned long lastNoTargetPrint = 0;
 unsigned long lastTargetPrint = 0;
 unsigned long lastEventNotifyMs = 0;
 unsigned long lastWebPushMs = 0;
+bool hasNotifiedClose = false;
+int lastCloseCount = 0;
+unsigned long noCloseSinceMs = 0;
 unsigned long lastLocalTrackMs = 0;
 float lastLocalTrackAngle = 0.0f;
 bool hasLocalTrackAngle = false;
@@ -418,6 +422,7 @@ void publishPresenceEvent(const char *eventType, int targetCount, const TargetSa
 
 void triggerWebPush(const char *eventType, int targetCount, const TargetSample *primary) {
     if (WiFi.status() != WL_CONNECTED || INGEST_URL[0] == '\0' || DEVICE_SECRET[0] == '\0') {
+        Serial.println("[Push] skipped: WiFi disconnected or INGEST_URL/DEVICE_SECRET missing");
         return;
     }
     String base = String(INGEST_URL);
@@ -451,18 +456,33 @@ void triggerWebPush(const char *eventType, int targetCount, const TargetSample *
         return;
     }
 
+    // Classic ESP32 cannot reliably hold two concurrent mbedTLS sessions (~50 KB each)
+    if (ESP.getFreeHeap() < 75000 && mqttClient.connected()) {
+        mqttClient.loop();
+        mqttClient.disconnect();
+        tlsClient.stop();
+        lastMqttAttempt = 0;
+        delay(20);
+    }
+
     WiFiClientSecure pushTls;
     pushTls.setInsecure();
     HTTPClient http;
-    http.setTimeout(3500);
+    http.setReuse(false);
+    http.setTimeout(10000);
     if (!http.begin(pushTls, pushUrl)) {
+        Serial.printf("[Push] http.begin failed (heap=%u)\n", ESP.getFreeHeap());
+        pushTls.stop();
         return;
     }
     http.addHeader("Content-Type", "application/json");
     http.addHeader("x-device-secret", DEVICE_SECRET);
     int code = http.POST(reinterpret_cast<uint8_t *>(body), static_cast<size_t>(len));
-    Serial.printf("[Push] %s -> HTTP %d\n", eventType, code);
+    String resp = (code > 0) ? http.getString() : http.errorToString(code);
+    Serial.printf("[Push] %s -> HTTP %d (%s) [heap=%u]\n",
+                  eventType, code, resp.c_str(), ESP.getFreeHeap());
     http.end();
+    pushTls.stop();
 }
 
 void broadcastLocalTrack(const char *eventType, int targetCount, const TargetSample *primary) {
@@ -582,6 +602,7 @@ void ensureWifiAndMqtt(unsigned long now) {
             lastWifiAttempt = now;
             Serial.printf("[WiFi] Connecting to %s...\n", WIFI_SSID);
             WiFi.begin(WIFI_SSID, WIFI_PASS);
+            WiFi.setSleep(false);
         }
         return;
     }
@@ -633,6 +654,7 @@ void setup() {
 
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
+    WiFi.setSleep(false);
     Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
     unsigned long start = millis();
     while (WiFi.status() != WL_CONNECTED && (millis() - start < 8000)) {
@@ -739,17 +761,6 @@ void loop() {
 
         if (confirmedPresent && (notableChange || summaryDue)) {
             const TargetSample &p = validTargets[0];
-            bool countIncreased = countStableChanged && (validCount > lastLoggedCount);
-            if ((entered || countStableChanged) &&
-                (lastEventNotifyMs == 0 || (now - lastEventNotifyMs >= EVENT_NOTIFY_COOLDOWN_MS))) {
-                lastEventNotifyMs = now;
-                publishPresenceEvent(entered ? "entered" : "count_changed", validCount, &p);
-            }
-            if ((entered || countIncreased) &&
-                (lastWebPushMs == 0 || (now - lastWebPushMs >= PUSH_NOTIFY_COOLDOWN_MS))) {
-                lastWebPushMs = now;
-                triggerWebPush(entered ? "entered" : "count_changed", validCount, &p);
-            }
             queueLocalLog(HistoryEntry{currentEpochSec(), now, true, validCount, p.xMm, p.yMm, p.distMm, p.angleDeg});
             hasLoggedState = true;
             lastLoggedValid = true;
@@ -758,6 +769,52 @@ void loop() {
                 lastLoggedAngles[idx] = validTargets[idx].angleDeg;
             }
             lastSummaryLog = now;
+        }
+
+        if (confirmedPresent) {
+            int closeCount = 0;
+            const TargetSample *closestClose = nullptr;
+            for (int idx = 0; idx < validCount; idx++) {
+                if (validTargets[idx].distMm < NOTIFY_MAX_DIST_MM) {
+                    closeCount++;
+                    if (!closestClose || validTargets[idx].distMm < closestClose->distMm) {
+                        closestClose = &validTargets[idx];
+                    }
+                }
+            }
+
+            if (closeCount > 0 && closestClose) {
+                noCloseSinceMs = 0;
+                bool closeEntered = !hasNotifiedClose;
+                bool closeIncreased = hasNotifiedClose && (closeCount > lastCloseCount);
+
+                if (closeEntered || closeIncreased) {
+                    const char *evtName = closeEntered ? "entered" : "count_changed";
+                    if (lastEventNotifyMs == 0 || (now - lastEventNotifyMs >= EVENT_NOTIFY_COOLDOWN_MS)) {
+                        lastEventNotifyMs = now;
+                        publishPresenceEvent(evtName, closeCount, closestClose);
+                    }
+                    if (lastWebPushMs == 0 || (now - lastWebPushMs >= PUSH_NOTIFY_COOLDOWN_MS)) {
+                        lastWebPushMs = now;
+                        triggerWebPush(evtName, closeCount, closestClose);
+                    } else {
+                        Serial.printf("[Push] skipped: cooldown (%lu ms left)\n",
+                                      PUSH_NOTIFY_COOLDOWN_MS - (now - lastWebPushMs));
+                    }
+                }
+
+                hasNotifiedClose = true;
+                lastCloseCount = closeCount;
+            } else {
+                if (noCloseSinceMs == 0) {
+                    noCloseSinceMs = now;
+                }
+                if (hasNotifiedClose && (now - noCloseSinceMs >= MISSING_CONFIRM_MS)) {
+                    hasNotifiedClose = false;
+                    lastCloseCount = 0;
+                    publishPresenceEvent("cleared", 0, nullptr);
+                }
+            }
         }
 
         if (confirmedPresent) {
@@ -788,13 +845,20 @@ void loop() {
         if (noTargetSinceMs == 0) {
             noTargetSinceMs = now;
         }
+        if (noCloseSinceMs == 0) {
+            noCloseSinceMs = now;
+        }
         if (now - lastNoTargetPrint >= 2000) {
             lastNoTargetPrint = now;
             Serial.println("Searching... No valid targets in range.");
         }
+        if (hasNotifiedClose && (now - noCloseSinceMs >= MISSING_CONFIRM_MS)) {
+            hasNotifiedClose = false;
+            lastCloseCount = 0;
+            publishPresenceEvent("cleared", 0, nullptr);
+        }
         if (lastLoggedValid && (now - noTargetSinceMs >= MISSING_CONFIRM_MS)) {
             broadcastLocalTrack("cleared", 0, nullptr);
-            publishPresenceEvent("cleared", 0, nullptr);
             queueLocalLog(HistoryEntry{currentEpochSec(), now, false, 0, 0, 0, 0, 0.0f});
             hasLoggedState = true;
             lastLoggedValid = false;
