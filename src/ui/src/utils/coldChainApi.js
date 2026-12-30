@@ -28,7 +28,7 @@ export function normalizeRole(raw) {
 
 export function loadAuthSession() {
   try {
-    const raw = localStorage.getItem(AUTH_KEY);
+    const raw = localStorage.getItem(AUTH_KEY) || sessionStorage.getItem(AUTH_KEY);
     if (!raw) return { token: "", user: null, org: null, entity: null };
     const parsed = JSON.parse(raw);
     if (parsed?.user) {
@@ -40,12 +40,20 @@ export function loadAuthSession() {
   }
 }
 
-export function saveAuthSession(session) {
-  localStorage.setItem(AUTH_KEY, JSON.stringify(session));
+export function saveAuthSession(session, remember = true) {
+  const json = JSON.stringify(session);
+  if (remember) {
+    sessionStorage.removeItem(AUTH_KEY);
+    localStorage.setItem(AUTH_KEY, json);
+  } else {
+    localStorage.removeItem(AUTH_KEY);
+    sessionStorage.setItem(AUTH_KEY, json);
+  }
 }
 
 export function clearAuthSession() {
   localStorage.removeItem(AUTH_KEY);
+  sessionStorage.removeItem(AUTH_KEY);
   return { token: "", user: null, org: null, entity: null };
 }
 
@@ -246,12 +254,17 @@ export async function registerAccount(cfg, payload) {
       orgId = org.$id;
       entityId = "";
       role = "admin";
+    } else if (payload.org_key?.trim()) {
+      org = (db.orgs || []).find((o) => o.api_key === payload.org_key.trim()) || null;
+      if (!org) throw new Error("Invalid Organization Key (x-org-key)");
+      orgId = org.$id;
+      role = "user";
     } else if (orgId) {
       org = (db.orgs || []).find((o) => o.$id === orgId) || null;
       if (!org) throw new Error("Selected organization not found");
       role = "user";
     } else {
-      throw new Error("Provide an Organization Name to create an organization.");
+      throw new Error("Provide an Organization Name or Organization Key.");
     }
 
     const user = {
@@ -270,16 +283,19 @@ export async function registerAccount(cfg, payload) {
     writeSandbox(db);
     const { password: _, ...safeUser } = user;
     const session = { token: `sbx_${user.$id}`, user: safeUser, org, entity };
-    saveAuthSession(session);
+    saveAuthSession(session, payload.remember !== false);
     return { ok: true, ...session };
   }
   const data = await apiRequest(cfg, "/coldchain/auth/register", { method: "POST", body: payload });
-  saveAuthSession({
-    token: data.token,
-    user: { ...data.user, role: normalizeRole(data.user?.role) },
-    org: data.org || null,
-    entity: data.entity || null
-  });
+  saveAuthSession(
+    {
+      token: data.token,
+      user: { ...data.user, role: normalizeRole(data.user?.role) },
+      org: data.org || null,
+      entity: data.entity || null
+    },
+    payload.remember !== false
+  );
   return data;
 }
 
@@ -300,16 +316,19 @@ export async function loginAccount(cfg, payload) {
     const { password: _, ...safeUser } = user;
     safeUser.role = normalizeRole(safeUser.role);
     const session = { token: `sbx_${user.$id}`, user: safeUser, org, entity };
-    saveAuthSession(session);
+    saveAuthSession(session, payload.remember !== false);
     return { ok: true, ...session };
   }
   const data = await apiRequest(cfg, "/coldchain/auth/login", { method: "POST", body: payload });
-  saveAuthSession({
-    token: data.token,
-    user: { ...data.user, role: normalizeRole(data.user?.role) },
-    org: data.org || null,
-    entity: data.entity || null
-  });
+  saveAuthSession(
+    {
+      token: data.token,
+      user: { ...data.user, role: normalizeRole(data.user?.role) },
+      org: data.org || null,
+      entity: data.entity || null
+    },
+    payload.remember !== false
+  );
   return data;
 }
 
@@ -320,14 +339,98 @@ export async function fetchCurrentAccount(cfg) {
     return auth;
   }
   const data = await apiRequest(cfg, "/coldchain/auth/me");
+  const remembered = Boolean(localStorage.getItem(AUTH_KEY));
   const session = {
     token: auth.token,
     user: { ...data.user, role: normalizeRole(data.user?.role) },
     org: data.org || null,
     entity: data.entity || null
   };
-  saveAuthSession(session);
+  saveAuthSession(session, remembered);
   return session;
+}
+
+export async function updateAuthProfile(cfg, payload) {
+  if (cfg.sandboxMode) {
+    const db = readSandbox();
+    const auth = loadAuthSession();
+    db.users = (db.users || []).map((u) =>
+      u.$id === auth?.user?.$id ? { ...u, name: payload.name, phone: payload.phone || "" } : u
+    );
+    writeSandbox(db);
+    const updatedUser = { ...auth.user, name: payload.name, phone: payload.phone || "" };
+    saveAuthSession({ ...auth, user: updatedUser }, Boolean(localStorage.getItem(AUTH_KEY)));
+    return { ok: true, user: updatedUser };
+  }
+  const data = await apiRequest(cfg, "/coldchain/auth/profile", { method: "POST", body: payload });
+  const auth = loadAuthSession();
+  const updatedUser = { ...data.user, role: normalizeRole(data.user?.role) };
+  saveAuthSession({ ...auth, user: updatedUser }, Boolean(localStorage.getItem(AUTH_KEY)));
+  return data;
+}
+
+export async function changeAuthPassword(cfg, payload) {
+  if (cfg.sandboxMode) {
+    const db = readSandbox();
+    const auth = loadAuthSession();
+    const found = (db.users || []).find((u) => u.$id === auth?.user?.$id);
+    if (!found || found.password !== payload.current_password) {
+      throw new Error("Current password is incorrect");
+    }
+    db.users = (db.users || []).map((u) =>
+      u.$id === found.$id ? { ...u, password: payload.new_password } : u
+    );
+    writeSandbox(db);
+    return { ok: true };
+  }
+  return apiRequest(cfg, "/coldchain/auth/password", { method: "POST", body: payload });
+}
+
+export async function resetTeamPassword(cfg, { user_id, new_password }) {
+  if (cfg.sandboxMode) {
+    const db = readSandbox();
+    db.users = (db.users || []).map((u) =>
+      u.$id === user_id ? { ...u, password: new_password } : u
+    );
+    writeSandbox(db);
+    return { ok: true };
+  }
+  return apiRequest(cfg, "/coldchain/users/reset-password", {
+    method: "POST",
+    body: { user_id, new_password }
+  });
+}
+
+export async function assignBridgeUser(cfg, bridgeId, userId) {
+  if (cfg.sandboxMode) {
+    const db = readSandbox();
+    db.masters = (db.masters || []).map((m) =>
+      m.$id === bridgeId ? { ...m, user_id: userId || "" } : m
+    );
+    writeSandbox(db);
+    const updated = db.masters.find((m) => m.$id === bridgeId);
+    return { ok: true, bridge: updated, master: updated };
+  }
+  return apiRequest(cfg, "/coldchain/bridges/assign", {
+    method: "POST",
+    body: { bridge_id: bridgeId, user_id: userId || "" }
+  });
+}
+
+export async function assignBeaconUser(cfg, beaconId, userId) {
+  if (cfg.sandboxMode) {
+    const db = readSandbox();
+    db.beacons = (db.beacons || []).map((b) =>
+      b.$id === beaconId ? { ...b, user_id: userId || "" } : b
+    );
+    writeSandbox(db);
+    const updated = db.beacons.find((b) => b.$id === beaconId);
+    return { ok: true, beacon: updated };
+  }
+  return apiRequest(cfg, "/coldchain/beacons/assign", {
+    method: "POST",
+    body: { beacon_id: beaconId, user_id: userId || "" }
+  });
 }
 
 export async function createTeamUser(cfg, payload) {
@@ -386,6 +489,17 @@ export async function fetchColdChainOverview(cfg) {
         }
         return true;
       });
+    let scopedMasters = filterItems(db.masters || []);
+    let scopedBeacons = filterItems(db.beacons || []);
+    let scopedLogs = filterItems(db.logs || []);
+    if (role === "user" && auth?.user?.$id) {
+      const uid = auth.user.$id;
+      scopedMasters = scopedMasters.filter((m) => m.user_id === uid);
+      const mIds = new Set(scopedMasters.map((m) => m.$id));
+      scopedBeacons = scopedBeacons.filter((b) => b.user_id === uid || mIds.has(b.master_id));
+      const bIds = new Set(scopedBeacons.map((b) => b.$id));
+      scopedLogs = scopedLogs.filter((l) => bIds.has(l.beacon_id) || l.user_id === uid);
+    }
     const safeUsers = (db.users || [])
       .filter((u) => {
         if (role === "user") return u.$id === auth?.user?.$id;
@@ -402,14 +516,17 @@ export async function fetchColdChainOverview(cfg) {
       scoped_entity_id: lockedEntityId,
       orgs: lockedOrgId ? db.orgs.filter((o) => o.$id === lockedOrgId) : db.orgs,
       entities: filterItems(db.entities || [], true),
-      masters: filterItems(db.masters || []),
-      beacons: filterItems(db.beacons || []),
-      logs: filterItems(db.logs || []),
+      masters: scopedMasters,
+      beacons: scopedBeacons,
+      logs: scopedLogs,
       users: safeUsers,
       sandbox: true
     };
   }
-  const qs = cfg.activeOrgId ? `?org_id=${encodeURIComponent(cfg.activeOrgId)}` : "";
+  const params = new URLSearchParams();
+  if (cfg.activeOrgId) params.set("org_id", cfg.activeOrgId);
+  if (cfg.activeUserId) params.set("user_id", cfg.activeUserId);
+  const qs = params.toString() ? `?${params.toString()}` : "";
   return apiRequest(cfg, `/coldchain/overview${qs}`);
 }
 
@@ -474,6 +591,7 @@ export async function registerMaster(cfg, payload) {
     const master = {
       $id: makeId("brg"),
       org_id: entity?.org_id || cfg.activeOrgId || "",
+      user_id: payload.user_id || "",
       ...payload,
       device_uid: uid,
       device_secret: secret,
@@ -503,6 +621,7 @@ export async function registerBeacon(cfg, payload) {
       org_id: master?.org_id || cfg.activeOrgId || "",
       entity_id: master?.entity_id || payload.entity_id || "",
       master_id: payload.master_id,
+      user_id: payload.user_id || master?.user_id || "",
       name: payload.name,
       mac_address: mac,
       model: payload.model || "Beacon",

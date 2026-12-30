@@ -1,12 +1,13 @@
 {
   "name": "temperature_beacons",
   "tableId": "temperature_beacons",
-  "displayName": "Holyiot 22049 Beacons",
-  "description": "Holyiot 22049 BLE temperature/humidity beacons bound to an ESP32 master gateway",
+  "displayName": "Temperature Beacons",
+  "description": "BLE temperature/humidity beacons bound to a Bridge and optional user",
   "columns": [
     { "key": "org_id", "type": "varchar", "size": 64, "required": false },
     { "key": "entity_id", "type": "varchar", "size": 64, "required": true },
     { "key": "master_id", "type": "varchar", "size": 64, "required": true },
+    { "key": "user_id", "type": "varchar", "size": 64, "required": false },
     { "key": "name", "type": "varchar", "size": 120, "required": true },
     { "key": "mac_address", "type": "varchar", "size": 32, "required": true },
     { "key": "model", "type": "varchar", "size": 48, "required": false },

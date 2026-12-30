@@ -367,6 +367,27 @@ def _row_in_scope(row: dict | None, scope: dict, *, entity_attr: str = "entity_i
     return True
 
 
+def _filter_user_devices(masters: list[dict], beacons: list[dict], logs: list[dict], uid: str) -> tuple[list[dict], list[dict], list[dict]]:
+    """Filter Bridges, Beacons, and Logs to items linked to uid (or via parent Bridge)."""
+    if not uid:
+        return [], [], []
+    linked_masters = [m for m in masters if str(m.get("user_id") or "") == uid]
+    linked_master_ids = {m["$id"] for m in linked_masters}
+    linked_beacons = [
+        b
+        for b in beacons
+        if str(b.get("user_id") or "") == uid or str(b.get("master_id") or "") in linked_master_ids
+    ]
+    linked_beacon_ids = {b["$id"] for b in linked_beacons}
+    linked_logs = [
+        l
+        for l in logs
+        if str(l.get("beacon_id") or "") in linked_beacon_ids
+        or str(l.get("user_id") or "") == uid
+    ]
+    return linked_masters, linked_beacons, linked_logs
+
+
 def _delete_with_scope(appwrite_req, endpoint: str, project_id: str, database_id: str, table_id: str, row_id: str, scope: dict, api_key: str, *, entity_attr: str = "entity_id") -> bool:
     if scope["locked_org_id"] or scope["locked_entity_id"]:
         row = _get_row(appwrite_req, endpoint, project_id, database_id, table_id, row_id, api_key)
@@ -446,6 +467,55 @@ def handle_coldchain_request(
         )
         return json_res(context, {"ok": True, "user": _safe_user(user), "org": org, "entity": entity})
 
+    if method == "POST" and subpath in {"/auth/profile", "/auth/password"}:
+        claims = verify_auth_token(_extract_bearer_token(req_headers))
+        if not claims:
+            return json_res(context, {"error": "Invalid or expired session token"}, 401)
+        try:
+            body = parse_json_body(context.req, allow_empty=False)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return json_res(context, {"error": "Invalid JSON"}, 400)
+        if not isinstance(body, dict):
+            return json_res(context, {"error": "JSON body must be an object"}, 400)
+        user = _get_row(appwrite_req, endpoint, project_id, database_id, users_table, claims["uid"], api_key)
+        if not user:
+            return json_res(context, {"error": "User not found"}, 404)
+
+        if subpath == "/auth/profile":
+            new_name = str(body.get("name") or "").strip()[:120]
+            new_phone = str(body.get("phone") or "").strip()[:24]
+            if not new_name:
+                return json_res(context, {"error": "Name is required"}, 400)
+            _, updated = _update_row(
+                appwrite_req,
+                endpoint,
+                project_id,
+                database_id,
+                users_table,
+                user["$id"],
+                {"name": new_name, "phone": new_phone},
+                api_key,
+            )
+            return json_res(context, {"ok": True, "user": _safe_user(updated)})
+
+        current_pw = str(body.get("current_password") or "")
+        new_pw = str(body.get("new_password") or "")
+        if not verify_password(current_pw, user.get("password_hash", "")):
+            return json_res(context, {"error": "Current password is incorrect"}, 401)
+        if len(new_pw) < 6:
+            return json_res(context, {"error": "New password must be at least 6 characters"}, 400)
+        _update_row(
+            appwrite_req,
+            endpoint,
+            project_id,
+            database_id,
+            users_table,
+            user["$id"],
+            {"password_hash": hash_password(new_pw)},
+            api_key,
+        )
+        return json_res(context, {"ok": True, "message": "Password updated"})
+
     if method == "POST" and subpath in {"/auth/register", "/auth/login"}:
         try:
             body = parse_json_body(context.req, allow_empty=False)
@@ -519,11 +589,12 @@ def handle_coldchain_request(
         org = None
         entity = None
         org_id = str(body.get("org_id") or "").strip()
+        org_key_join = str(body.get("org_key") or "").strip()
         entity_id = str(body.get("entity_id") or "").strip()
         org_name = str(body.get("org_name") or "").strip()[:160]
         claim_dev = bool(body.get("claim_developer"))
 
-        if (not has_dev and (claim_dev or (not org_name and not org_id))):
+        if (not has_dev and (claim_dev or (not org_name and not org_id and not org_key_join))):
             role = ROLE_DEVELOPER
             org_id = ""
             entity_id = ""
@@ -544,6 +615,25 @@ def handle_coldchain_request(
             org_id = org["$id"]
             entity_id = ""
             role = ROLE_ADMIN
+        elif org_key_join:
+            key_matches = _list_rows(
+                appwrite_req,
+                endpoint,
+                project_id,
+                database_id,
+                orgs_table,
+                api_key,
+                [{"method": "equal", "attribute": "api_key", "values": [org_key_join]}, {"method": "limit", "values": [1]}],
+            )
+            if not key_matches:
+                return json_res(context, {"error": "Invalid Organization Key (x-org-key)"}, 404)
+            org = key_matches[0]
+            org_id = org["$id"]
+            role = ROLE_USER
+            if entity_id:
+                entity = _get_row(appwrite_req, endpoint, project_id, database_id, entities_table, entity_id, api_key)
+                if not entity or str(entity.get("org_id") or "") != org_id:
+                    return json_res(context, {"error": "Selected entity does not belong to organization"}, 400)
         elif org_id:
             org = _get_row(appwrite_req, endpoint, project_id, database_id, orgs_table, org_id, api_key)
             if not org:
@@ -556,7 +646,7 @@ def handle_coldchain_request(
         else:
             return json_res(
                 context,
-                {"error": "Developer already exists. Provide an Organization Name to create an organization."},
+                {"error": "Provide an Organization Name to create an org, or an Organization Key to join one."},
                 400,
             )
 
@@ -725,6 +815,7 @@ def handle_coldchain_request(
                 "entity_id": master["entity_id"],
                 "master_id": master["$id"],
                 "beacon_id": beacon["$id"],
+                "user_id": beacon.get("user_id") or master.get("user_id") or "",
                 "mac_address": mac,
                 "temperature_c": temp_c,
                 "humidity": float(humidity) if humidity is not None else None,
@@ -823,10 +914,14 @@ def handle_coldchain_request(
         beacons = _list_rows(appwrite_req, endpoint, project_id, database_id, beacons_table, api_key, child_queries)
         logs = _list_rows(appwrite_req, endpoint, project_id, database_id, logs_table, api_key, log_queries)
 
+        filter_uid = str(query.get("user_id") or "").strip()
         if role == ROLE_USER and scope["user_id"]:
+            masters, beacons, logs = _filter_user_devices(masters, beacons, logs, scope["user_id"])
             self_row = _get_row(appwrite_req, endpoint, project_id, database_id, users_table, scope["user_id"], api_key)
             users = [_safe_user(self_row)] if self_row else []
         else:
+            if filter_uid:
+                masters, beacons, logs = _filter_user_devices(masters, beacons, logs, filter_uid)
             user_queries = [{"method": "orderDesc", "attribute": "$createdAt"}, {"method": "limit", "values": [200]}]
             if effective_org_id:
                 user_queries.append({"method": "equal", "attribute": "org_id", "values": [effective_org_id]})
@@ -879,6 +974,11 @@ def handle_coldchain_request(
         if effective_entity_id:
             queries.append({"method": "equal", "attribute": "entity_id", "values": [effective_entity_id]})
         rows = _list_rows(appwrite_req, endpoint, project_id, database_id, masters_table, api_key, queries)
+        if role == ROLE_USER and scope["user_id"]:
+            rows = [m for m in rows if str(m.get("user_id") or "") == scope["user_id"]]
+        elif query.get("user_id"):
+            uid_f = str(query["user_id"]).strip()
+            rows = [m for m in rows if str(m.get("user_id") or "") == uid_f]
         return json_res(context, {"ok": True, "bridges": rows, "masters": rows})
 
     if method == "GET" and subpath == "/beacons":
@@ -890,7 +990,13 @@ def handle_coldchain_request(
         bridge_filter = query.get("bridge_id") or query.get("master_id")
         if bridge_filter:
             queries.append({"method": "equal", "attribute": "master_id", "values": [str(bridge_filter)]})
-        return json_res(context, {"ok": True, "beacons": _list_rows(appwrite_req, endpoint, project_id, database_id, beacons_table, api_key, queries)})
+        rows = _list_rows(appwrite_req, endpoint, project_id, database_id, beacons_table, api_key, queries)
+        if role == ROLE_USER and scope["user_id"]:
+            rows = [b for b in rows if str(b.get("user_id") or "") == scope["user_id"]]
+        elif query.get("user_id"):
+            uid_f = str(query["user_id"]).strip()
+            rows = [b for b in rows if str(b.get("user_id") or "") == uid_f]
+        return json_res(context, {"ok": True, "beacons": rows})
 
     if method == "GET" and subpath == "/logs":
         try:
@@ -1241,6 +1347,93 @@ def handle_coldchain_request(
         )
         return json_res(context, {"ok": True, "user": _safe_user(created_user)}, 201)
 
+    # --- Admin/Developer/Supervisor Reset User Password ---
+    if method == "POST" and subpath == "/users/reset-password":
+        if role == ROLE_USER:
+            return json_res(context, {"error": "Forbidden"}, 403)
+        target_uid = str(body.get("user_id") or body.get("id") or "").strip()
+        new_pw = str(body.get("new_password") or body.get("password") or "")
+        if not target_uid or len(new_pw) < 6:
+            return json_res(context, {"error": "user_id and new_password (min 6 chars) are required"}, 400)
+        target_user = _get_row(appwrite_req, endpoint, project_id, database_id, users_table, target_uid, api_key)
+        if not target_user:
+            return json_res(context, {"error": "User not found"}, 404)
+        target_role = _normalize_role(target_user.get("role"))
+        if role != ROLE_DEVELOPER and target_role == ROLE_DEVELOPER:
+            return json_res(context, {"error": "Forbidden"}, 403)
+        if role == ROLE_SUPERVISOR and target_role != ROLE_USER:
+            return json_res(context, {"error": "Supervisors can only reset entity user passwords"}, 403)
+        if not _row_in_scope(target_user, scope):
+            return json_res(context, {"error": "User belongs to another scope"}, 403)
+        _update_row(
+            appwrite_req,
+            endpoint,
+            project_id,
+            database_id,
+            users_table,
+            target_uid,
+            {"password_hash": hash_password(new_pw)},
+            api_key,
+        )
+        return json_res(context, {"ok": True, "user_id": target_uid})
+
+    # --- Assign / Link Bridge or Beacon to a User ---
+    if method == "POST" and subpath in {"/bridges/assign", "/masters/assign"}:
+        if role == ROLE_USER:
+            return json_res(context, {"error": "Forbidden"}, 403)
+        bridge_id = str(body.get("bridge_id") or body.get("master_id") or body.get("id") or "").strip()
+        target_uid = str(body.get("user_id") or "").strip()
+        if not bridge_id:
+            return json_res(context, {"error": "bridge_id is required"}, 400)
+        bridge_doc = _get_row(appwrite_req, endpoint, project_id, database_id, masters_table, bridge_id, api_key)
+        if not _row_in_scope(bridge_doc, scope):
+            return json_res(context, {"error": "Bridge not found or out of scope"}, 404)
+        if target_uid:
+            u_doc = _get_row(appwrite_req, endpoint, project_id, database_id, users_table, target_uid, api_key)
+            if not u_doc:
+                return json_res(context, {"error": "Target user not found"}, 404)
+            if u_doc.get("org_id") and bridge_doc.get("org_id") and str(u_doc.get("org_id")) != str(bridge_doc.get("org_id")):
+                return json_res(context, {"error": "User belongs to another organization"}, 403)
+        _, updated = _update_row(
+            appwrite_req,
+            endpoint,
+            project_id,
+            database_id,
+            masters_table,
+            bridge_id,
+            {"user_id": target_uid},
+            api_key,
+        )
+        return json_res(context, {"ok": True, "bridge": updated, "master": updated})
+
+    if method == "POST" and subpath == "/beacons/assign":
+        if role == ROLE_USER:
+            return json_res(context, {"error": "Forbidden"}, 403)
+        beacon_id = str(body.get("beacon_id") or body.get("id") or "").strip()
+        target_uid = str(body.get("user_id") or "").strip()
+        if not beacon_id:
+            return json_res(context, {"error": "beacon_id is required"}, 400)
+        beacon_doc = _get_row(appwrite_req, endpoint, project_id, database_id, beacons_table, beacon_id, api_key)
+        if not _row_in_scope(beacon_doc, scope):
+            return json_res(context, {"error": "Beacon not found or out of scope"}, 404)
+        if target_uid:
+            u_doc = _get_row(appwrite_req, endpoint, project_id, database_id, users_table, target_uid, api_key)
+            if not u_doc:
+                return json_res(context, {"error": "Target user not found"}, 404)
+            if u_doc.get("org_id") and beacon_doc.get("org_id") and str(u_doc.get("org_id")) != str(beacon_doc.get("org_id")):
+                return json_res(context, {"error": "User belongs to another organization"}, 403)
+        _, updated = _update_row(
+            appwrite_req,
+            endpoint,
+            project_id,
+            database_id,
+            beacons_table,
+            beacon_id,
+            {"user_id": target_uid},
+            api_key,
+        )
+        return json_res(context, {"ok": True, "beacon": updated})
+
     # --- Register Organization (Developer only) ---
     if method == "POST" and subpath == "/orgs":
         if role != ROLE_DEVELOPER:
@@ -1317,9 +1510,18 @@ def handle_coldchain_request(
         except (TypeError, ValueError):
             scan_interval = 60
 
+        assigned_uid = str(body.get("user_id") or "").strip()
+        if assigned_uid:
+            u_doc = _get_row(appwrite_req, endpoint, project_id, database_id, users_table, assigned_uid, api_key)
+            if not u_doc:
+                return json_res(context, {"error": "Assigned user not found"}, 404)
+            if u_doc.get("org_id") and entity.get("org_id") and str(u_doc.get("org_id")) != str(entity.get("org_id")):
+                return json_res(context, {"error": "Assigned user belongs to another organization"}, 403)
+
         payload = {
             "org_id": entity.get("org_id") or locked_org_id or "",
             "entity_id": entity_id,
+            "user_id": assigned_uid,
             "name": name,
             "device_uid": device_uid,
             "hardware_type": str(body.get("hardware_type") or "bridge").strip()[:48],
@@ -1358,10 +1560,19 @@ def handle_coldchain_request(
         if min_temp_c >= max_temp_c:
             return json_res(context, {"error": "min_temp_c must be less than max_temp_c"}, 400)
 
+        assigned_uid = str(body.get("user_id") or master.get("user_id") or "").strip()
+        if assigned_uid:
+            u_doc = _get_row(appwrite_req, endpoint, project_id, database_id, users_table, assigned_uid, api_key)
+            if not u_doc:
+                return json_res(context, {"error": "Assigned user not found"}, 404)
+            if u_doc.get("org_id") and master.get("org_id") and str(u_doc.get("org_id")) != str(master.get("org_id")):
+                return json_res(context, {"error": "Assigned user belongs to another organization"}, 403)
+
         payload = {
             "org_id": master.get("org_id") or locked_org_id or "",
             "entity_id": master["entity_id"],
             "master_id": master["$id"],
+            "user_id": assigned_uid,
             "name": name,
             "mac_address": mac_address,
             "model": str(body.get("model") or "Beacon").strip()[:48],

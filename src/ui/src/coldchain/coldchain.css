@@ -1089,6 +1089,36 @@
   background: var(--danger);
 }
 
+.cc-pw-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.cc-pw-wrap input {
+  flex: 1;
+  min-width: 0;
+}
+
+.cc-inline-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.cc-inline-select {
+  background: var(--input-bg);
+  color: var(--text);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 0.74rem;
+  max-width: 150px;
+}
+
 @media (max-width: 980px) {
   .cc-steps-grid {
     grid-template-columns: 1fr;

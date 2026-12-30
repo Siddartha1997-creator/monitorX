@@ -1,11 +1,12 @@
 {
   "name": "master_devices",
   "tableId": "master_devices",
-  "displayName": "ESP32 Master Gateways",
-  "description": "ESP32 BLE-to-Cloud master gateways linked to a registered entity",
+  "displayName": "Bridges",
+  "description": "BLE-to-Cloud Bridges linked to a registered entity and optional user",
   "columns": [
     { "key": "org_id", "type": "varchar", "size": 64, "required": false },
     { "key": "entity_id", "type": "varchar", "size": 64, "required": true },
+    { "key": "user_id", "type": "varchar", "size": 64, "required": false },
     { "key": "name", "type": "varchar", "size": 120, "required": true },
     { "key": "device_uid", "type": "varchar", "size": 64, "required": true },
     { "key": "hardware_type", "type": "varchar", "size": 48, "required": false },

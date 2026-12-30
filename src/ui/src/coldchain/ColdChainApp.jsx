@@ -8,6 +8,9 @@ import {
   ORG_PLANS,
   TEMP_PRESETS,
   USER_ROLES,
+  assignBeaconUser,
+  assignBridgeUser,
+  changeAuthPassword,
   clearAuthSession,
   computeDemoSample,
   createTeamUser,
@@ -27,10 +30,12 @@ import {
   registerEntity,
   registerMaster,
   registerOrganization,
+  resetTeamPassword,
   saveColdChainConfig,
   sendTestTelemetry,
   syncColdChainTables,
-  syncDemoToAppwrite
+  syncDemoToAppwrite,
+  updateAuthProfile
 } from "../utils/coldChainApi";
 import "./coldchain.css";
 
@@ -81,6 +86,7 @@ export default function ColdChainApp({
     scoped_entity_id: ""
   });
   const [selectedEntityId, setSelectedEntityId] = useState("");
+  const [selectedUserId, setSelectedUserId] = useState("");
   const [dirEntityId, setDirEntityId] = useState("");
   const [dirBridgeId, setDirBridgeId] = useState("");
   const [demoMode, setDemoMode] = useState(false);
@@ -92,12 +98,14 @@ export default function ColdChainApp({
   const [toast, setToast] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [authStatus, setAuthStatus] = useState({
     checked: false,
     has_users: true,
     has_developer: true
   });
-  const [authMode, setAuthMode] = useState("login"); // "login" | "register" | "developer"
+  const [authMode, setAuthMode] = useState("login"); // "login" | "register" | "join" | "developer"
   const [latestMasterCreds, setLatestMasterCreds] = useState(null);
   const [latestOrgCreds, setLatestOrgCreds] = useState(null);
 
@@ -107,10 +115,26 @@ export default function ColdChainApp({
     phone: "+91 ",
     password: "",
     org_name: "",
+    org_key: "",
     plan_tier: "starter",
     billing_state: "Karnataka",
-    gstin: ""
+    gstin: "",
+    remember: true
   });
+
+  const [profileForm, setProfileForm] = useState({
+    name: "",
+    phone: ""
+  });
+
+  const [pwForm, setPwForm] = useState({
+    current_password: "",
+    new_password: "",
+    confirm_password: ""
+  });
+
+  const [resetPwUser, setResetPwUser] = useState(null);
+  const [resetPwValue, setResetPwValue] = useState("");
 
   const [teamForm, setTeamForm] = useState({
     name: "",
@@ -146,6 +170,7 @@ export default function ColdChainApp({
 
   const [masterForm, setMasterForm] = useState({
     entity_id: "",
+    user_id: "",
     name: "",
     device_uid: "",
     hardware_type: "bridge",
@@ -154,6 +179,7 @@ export default function ColdChainApp({
 
   const [beaconForm, setBeaconForm] = useState({
     master_id: "",
+    user_id: "",
     name: "",
     mac_address: "",
     zone_name: "Custom Storage Zone",
@@ -361,16 +387,20 @@ export default function ColdChainApp({
   }, [sidebarCollapsed]);
 
   useEffect(() => {
-    if (!registerModalOpen && !authModalOpen && !settingsOpen) return undefined;
+    if (!registerModalOpen && !authModalOpen && !settingsOpen && !accountModalOpen && !resetPwUser) {
+      return undefined;
+    }
     const onKeyDown = (e) => {
       if (e.key !== "Escape") return;
       if (registerModalOpen) setRegisterModalOpen(false);
       if (authModalOpen) setAuthModalOpen(false);
       if (settingsOpen) setSettingsOpen(false);
+      if (accountModalOpen) setAccountModalOpen(false);
+      if (resetPwUser) setResetPwUser(null);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [registerModalOpen, authModalOpen, settingsOpen]);
+  }, [registerModalOpen, authModalOpen, settingsOpen, accountModalOpen, resetPwUser]);
 
   const orgMap = useMemo(
     () => Object.fromEntries(overview.orgs.map((o) => [o.$id, o])),
@@ -388,21 +418,42 @@ export default function ColdChainApp({
     () => Object.fromEntries(overview.beacons.map((b) => [b.$id, b])),
     [overview.beacons]
   );
+  const userMap = useMemo(
+    () => Object.fromEntries((overview.users || []).map((u) => [u.$id, u])),
+    [overview.users]
+  );
 
   const visibleBeacons = useMemo(
     () =>
-      selectedEntityId
-        ? overview.beacons.filter((b) => b.entity_id === selectedEntityId)
-        : overview.beacons,
-    [overview.beacons, selectedEntityId]
+      overview.beacons.filter((b) => {
+        if (selectedEntityId && b.entity_id !== selectedEntityId) return false;
+        if (selectedUserId) {
+          const mst = masterMap[b.master_id];
+          if (b.user_id !== selectedUserId && mst?.user_id !== selectedUserId) return false;
+        }
+        return true;
+      }),
+    [overview.beacons, selectedEntityId, selectedUserId, masterMap]
   );
 
   const visibleLogs = useMemo(
     () =>
-      selectedEntityId
-        ? overview.logs.filter((l) => l.entity_id === selectedEntityId)
-        : overview.logs,
-    [overview.logs, selectedEntityId]
+      overview.logs.filter((l) => {
+        if (selectedEntityId && l.entity_id !== selectedEntityId) return false;
+        if (selectedUserId) {
+          const bcn = beaconMap[l.beacon_id];
+          const mst = masterMap[l.master_id];
+          if (
+            l.user_id !== selectedUserId &&
+            bcn?.user_id !== selectedUserId &&
+            mst?.user_id !== selectedUserId
+          ) {
+            return false;
+          }
+        }
+        return true;
+      }),
+    [overview.logs, selectedEntityId, selectedUserId, beaconMap, masterMap]
   );
 
   const excursionCount = useMemo(
@@ -489,12 +540,15 @@ export default function ColdChainApp({
         authMode === "login"
           ? await loginAccount(config, {
               email: authForm.email,
-              password: authForm.password
+              password: authForm.password,
+              remember: authForm.remember
             })
           : await registerAccount(config, {
               ...authForm,
-              org_name: authMode === "developer" ? "" : authForm.org_name,
-              claim_developer: authMode === "developer"
+              org_name: authMode === "register" ? authForm.org_name : "",
+              org_key: authMode === "join" ? authForm.org_key : "",
+              claim_developer: authMode === "developer",
+              remember: authForm.remember
             });
       setSession({
         token: data.token,
@@ -513,6 +567,7 @@ export default function ColdChainApp({
         setConfig(nextCfg);
       }
       setAuthModalOpen(false);
+      setShowPassword(false);
       setAuthForm((p) => ({ ...p, password: "" }));
       setToast(
         authMode === "login"
@@ -522,6 +577,110 @@ export default function ColdChainApp({
       await loadOverview();
     } catch (err) {
       setError(err.message || "Authentication failed");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const openAccountModal = () => {
+    setProfileForm({
+      name: activeUser?.name || "",
+      phone: activeUser?.phone || ""
+    });
+    setPwForm({ current_password: "", new_password: "", confirm_password: "" });
+    setAccountModalOpen(true);
+    setMobileMenuOpen(false);
+  };
+
+  const handleProfileSave = async (e) => {
+    e.preventDefault();
+    setBusyAction("profile");
+    setError("");
+    try {
+      const res = await updateAuthProfile(config, profileForm);
+      setSession((prev) => ({ ...prev, user: res.user }));
+      setToast("Profile updated");
+      await loadOverview();
+    } catch (err) {
+      setError(err.message || "Could not update profile");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handlePasswordChange = async (e) => {
+    e.preventDefault();
+    if (pwForm.new_password !== pwForm.confirm_password) {
+      setError("New passwords do not match");
+      return;
+    }
+    setBusyAction("password");
+    setError("");
+    try {
+      await changeAuthPassword(config, {
+        current_password: pwForm.current_password,
+        new_password: pwForm.new_password
+      });
+      setPwForm({ current_password: "", new_password: "", confirm_password: "" });
+      setToast("Password updated successfully");
+    } catch (err) {
+      setError(err.message || "Failed to update password");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleResetUserPassword = async (e) => {
+    e.preventDefault();
+    if (!resetPwUser) return;
+    setBusyAction("reset-pw");
+    setError("");
+    try {
+      await resetTeamPassword(config, {
+        user_id: resetPwUser.$id,
+        new_password: resetPwValue
+      });
+      setToast(`Password reset for ${resetPwUser.name}`);
+      setResetPwUser(null);
+      setResetPwValue("");
+    } catch (err) {
+      setError(err.message || "Failed to reset password");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleAssignBridgeUser = async (bridgeId, userId) => {
+    setBusyAction(`assign-brg-${bridgeId}`);
+    setError("");
+    try {
+      await assignBridgeUser(config, bridgeId, userId);
+      setToast(
+        userId
+          ? `Linked Bridge to ${userMap[userId]?.name || "User"}`
+          : "Unlinked Bridge user"
+      );
+      await loadOverview();
+    } catch (err) {
+      setError(err.message || "Failed to link Bridge to user");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleAssignBeaconUser = async (beaconId, userId) => {
+    setBusyAction(`assign-bcn-${beaconId}`);
+    setError("");
+    try {
+      await assignBeaconUser(config, beaconId, userId);
+      setToast(
+        userId
+          ? `Linked Beacon to ${userMap[userId]?.name || "User"}`
+          : "Unlinked Beacon user"
+      );
+      await loadOverview();
+    } catch (err) {
+      setError(err.message || "Failed to link Beacon to user");
     } finally {
       setBusyAction("");
     }
@@ -655,9 +814,13 @@ export default function ColdChainApp({
       const created = res.bridge || res.master;
       setLatestMasterCreds(created);
       setToast(`Registered Bridge: ${created.name} (${created.device_uid})`);
-      setMasterForm((prev) => ({ ...prev, name: "", device_uid: "" }));
+      setMasterForm((prev) => ({ ...prev, name: "", device_uid: "", user_id: "" }));
       if (created?.$id) {
-        setBeaconForm((prev) => ({ ...prev, master_id: created.$id }));
+        setBeaconForm((prev) => ({
+          ...prev,
+          master_id: created.$id,
+          user_id: created.user_id || ""
+        }));
       }
       await loadOverview();
       setRegisterStep(3);
@@ -675,6 +838,7 @@ export default function ColdChainApp({
     try {
       const res = await registerBeacon(config, {
         master_id: beaconForm.master_id,
+        user_id: beaconForm.user_id,
         name: beaconForm.name,
         mac_address: beaconForm.mac_address,
         model: "Beacon",
@@ -995,14 +1159,17 @@ export default function ColdChainApp({
             </div>
           )}
 
-          <div className="cc-auth-tabs" style={{ gridTemplateColumns: showDevSetup ? "1fr 1fr 1fr" : "1fr 1fr" }}>
+          <div
+            className="cc-auth-tabs"
+            style={{ gridTemplateColumns: showDevSetup ? "repeat(4, 1fr)" : "repeat(3, 1fr)" }}
+          >
             {showDevSetup && (
               <button
                 type="button"
                 className={`cc-auth-tab ${authMode === "developer" ? "active" : ""}`}
                 onClick={() => setAuthMode("developer")}
               >
-                Initial Developer
+                Developer
               </button>
             )}
             <button
@@ -1017,7 +1184,14 @@ export default function ColdChainApp({
               className={`cc-auth-tab ${authMode === "register" ? "active" : ""}`}
               onClick={() => setAuthMode("register")}
             >
-              New Organization
+              New Org
+            </button>
+            <button
+              type="button"
+              className={`cc-auth-tab ${authMode === "join" ? "active" : ""}`}
+              onClick={() => setAuthMode("join")}
+            >
+              Join Org
             </button>
           </div>
 
@@ -1059,15 +1233,37 @@ export default function ColdChainApp({
 
             <label className="field">
               <span>Password * {authMode !== "login" ? "(min 6 chars)" : ""}</span>
-              <input
-                type="password"
-                required
-                minLength={authMode !== "login" ? 6 : undefined}
-                value={authForm.password}
-                onChange={(e) => setAuthForm((p) => ({ ...p, password: e.target.value }))}
-                placeholder="••••••••"
-              />
+              <div className="cc-pw-wrap">
+                <input
+                  type={showPassword ? "text" : "password"}
+                  required
+                  minLength={authMode !== "login" ? 6 : undefined}
+                  value={authForm.password}
+                  onChange={(e) => setAuthForm((p) => ({ ...p, password: e.target.value }))}
+                  placeholder="••••••••"
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setShowPassword((v) => !v)}
+                >
+                  {showPassword ? "Hide" : "Show"}
+                </button>
+              </div>
             </label>
+
+            {authMode === "join" && (
+              <label className="field">
+                <span>Organization Key (org_...) *</span>
+                <input
+                  type="text"
+                  required
+                  value={authForm.org_key}
+                  onChange={(e) => setAuthForm((p) => ({ ...p, org_key: e.target.value }))}
+                  placeholder="org_..."
+                />
+              </label>
+            )}
 
             {authMode === "register" && (
               <>
@@ -1116,6 +1312,15 @@ export default function ColdChainApp({
               </>
             )}
 
+            <label className="cc-inline-check">
+              <input
+                type="checkbox"
+                checked={authForm.remember}
+                onChange={(e) => setAuthForm((p) => ({ ...p, remember: e.target.checked }))}
+              />
+              <span>Keep me signed in on this device</span>
+            </label>
+
             <button type="submit" className="btn btn-accent" disabled={busyAction === "auth"}>
               {busyAction === "auth"
                 ? "Please wait..."
@@ -1123,7 +1328,9 @@ export default function ColdChainApp({
                   ? "Claim Initial Developer & Sign In"
                   : authMode === "register"
                     ? "Create Organization & Admin Account"
-                    : "Sign In"}
+                    : authMode === "join"
+                      ? "Join Organization"
+                      : "Sign In"}
             </button>
           </form>
 
@@ -1140,7 +1347,200 @@ export default function ColdChainApp({
         <footer style={{ textAlign: "center", fontSize: "0.75rem" }} className="muted">
           monitorX · Multi-Organization Bridge &amp; Beacon Telemetry Platform
         </footer>
-        {settingsModal}
+        {accountModalOpen && activeUser && (
+        <div className="modal-backdrop" onClick={() => setAccountModalOpen(false)}>
+          <div className="modal-card cc-modal-wide" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header panel-header">
+              <div>
+                <h2>Account &amp; Linked Hardware</h2>
+                <p className="modal-subtitle">
+                  {activeUser.email} ·{" "}
+                  {USER_ROLES[effectiveRole]?.label || effectiveRole}
+                  {activeOrg ? ` · ${activeOrg.name}` : ""}
+                  {activeEntity ? ` · ${activeEntity.name}` : ""}
+                </p>
+              </div>
+              <button
+                className="btn btn-sm btn-ghost"
+                type="button"
+                onClick={() => setAccountModalOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="cc-dev-callout">
+                <strong>Linked Hardware Summary</strong>
+                <span>
+                  Bridges assigned to you:{" "}
+                  <strong>
+                    {overview.masters.filter((m) => m.user_id === activeUser.$id).length}
+                  </strong>{" "}
+                  · Beacons assigned to you:{" "}
+                  <strong>
+                    {overview.beacons.filter((b) => b.user_id === activeUser.$id).length}
+                  </strong>
+                </span>
+              </div>
+
+              <form className="cc-form" onSubmit={handleProfileSave}>
+                <strong style={{ fontSize: "0.86rem" }}>Profile Details</strong>
+                <div className="field-row">
+                  <label className="field">
+                    <span>Full Name *</span>
+                    <input
+                      type="text"
+                      required
+                      value={profileForm.name}
+                      onChange={(e) =>
+                        setProfileForm((p) => ({ ...p, name: e.target.value }))
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Phone (+91)</span>
+                    <input
+                      type="tel"
+                      value={profileForm.phone}
+                      onChange={(e) =>
+                        setProfileForm((p) => ({ ...p, phone: e.target.value }))
+                      }
+                    />
+                  </label>
+                </div>
+                <button
+                  type="submit"
+                  className="btn btn-sm btn-accent"
+                  disabled={busyAction === "profile"}
+                >
+                  {busyAction === "profile" ? "Saving..." : "Update Profile"}
+                </button>
+              </form>
+
+              <form
+                className="cc-form"
+                style={{ paddingTop: "10px", borderTop: "1px solid var(--border-subtle)" }}
+                onSubmit={handlePasswordChange}
+              >
+                <strong style={{ fontSize: "0.86rem" }}>Change Password</strong>
+                <label className="field">
+                  <span>Current Password *</span>
+                  <input
+                    type="password"
+                    required
+                    value={pwForm.current_password}
+                    onChange={(e) =>
+                      setPwForm((p) => ({ ...p, current_password: e.target.value }))
+                    }
+                  />
+                </label>
+                <div className="field-row">
+                  <label className="field">
+                    <span>New Password (min 6 chars) *</span>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={pwForm.new_password}
+                      onChange={(e) =>
+                        setPwForm((p) => ({ ...p, new_password: e.target.value }))
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Confirm New Password *</span>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={pwForm.confirm_password}
+                      onChange={(e) =>
+                        setPwForm((p) => ({ ...p, confirm_password: e.target.value }))
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="cc-flow-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    onClick={() => {
+                      setAccountModalOpen(false);
+                      handleSignOut();
+                    }}
+                  >
+                    Sign Out
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-sm btn-accent"
+                    disabled={busyAction === "password"}
+                  >
+                    {busyAction === "password" ? "Updating..." : "Update Password"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {resetPwUser && (
+        <div className="modal-backdrop" onClick={() => setResetPwUser(null)}>
+          <form
+            className="modal-card"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleResetUserPassword}
+          >
+            <div className="modal-header panel-header">
+              <div>
+                <h2>Reset Password</h2>
+                <p className="modal-subtitle">
+                  Set a new password for {resetPwUser.name} ({resetPwUser.email})
+                </p>
+              </div>
+              <button
+                className="btn btn-sm btn-ghost"
+                type="button"
+                onClick={() => setResetPwUser(null)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="modal-body">
+              <label className="field">
+                <span>New Password (min 6 chars) *</span>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={resetPwValue}
+                  onChange={(e) => setResetPwValue(e.target.value)}
+                  placeholder="••••••••"
+                />
+              </label>
+            </div>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setResetPwUser(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-accent"
+                disabled={busyAction === "reset-pw"}
+              >
+                {busyAction === "reset-pw" ? "Saving..." : "Save Password"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {settingsModal}
       </div>
     );
   }
@@ -1174,13 +1574,13 @@ export default function ColdChainApp({
         <button
           type="button"
           className="cc-profile-switch"
-          title={activeUser ? `${activeUser.name} (${USER_ROLES[effectiveRole]?.label || effectiveRole})` : "Sign In"}
+          title={activeUser ? `${activeUser.name} (${USER_ROLES[effectiveRole]?.label || effectiveRole}) — Account & Security` : "Sign In"}
           onClick={() => {
             setMobileMenuOpen(false);
             if (!activeUser) {
               setAuthModalOpen(true);
             } else {
-              navigateTab("orgs");
+              openAccountModal();
             }
           }}
         >
@@ -1603,14 +2003,41 @@ export default function ColdChainApp({
                       </option>
                     ))}
                   </select>
+                  {canManageUsers && (overview.users || []).length > 0 && (
+                    <select
+                      aria-label="Filter by User"
+                      value={selectedUserId}
+                      onChange={(e) => setSelectedUserId(e.target.value)}
+                      style={{
+                        background: "var(--input-bg)",
+                        color: "var(--text)",
+                        border: "1px solid var(--border-subtle)",
+                        borderRadius: "10px",
+                        padding: "7px 10px"
+                      }}
+                    >
+                      <option value="">All Users ({(overview.users || []).length})</option>
+                      {(overview.users || []).map((u) => (
+                        <option key={u.$id} value={u.$id}>
+                          {u.name} ({USER_ROLES[u.role]?.label || u.role})
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
               </div>
 
               {!visibleBeacons.length ? (
                 <div className="photo-empty">
-                  <p>No temperature beacons registered yet.</p>
+                  <p>
+                    {effectiveRole === "user"
+                      ? "No Bridges or Beacons linked to your account yet."
+                      : "No temperature beacons registered yet."}
+                  </p>
                   <span className="muted">
-                    Click Register Fleet to add an Entity → Bridge → Beacon.
+                    {effectiveRole === "user"
+                      ? "Ask your Admin or Supervisor to link a Bridge or Beacon to your user account."
+                      : "Click Register Fleet to add an Entity → Bridge → Beacon."}
                   </span>
                 </div>
               ) : (
@@ -1682,6 +2109,12 @@ export default function ColdChainApp({
                         </div>
 
                         <div className="cc-meta-row">
+                          <span>
+                            Linked User:{" "}
+                            <strong>
+                              {userMap[beacon.user_id || mst?.user_id]?.name || "Unassigned"}
+                            </strong>
+                          </span>
                           <span>Last seen: {formatIstTime(beacon.last_seen_at)}</span>
                         </div>
 
@@ -1882,6 +2315,7 @@ export default function ColdChainApp({
                           (b) => b.master_id === mst.$id
                         ).length;
                         const isSel = dirBridgeId === mst.$id;
+                        const linkedUser = userMap[mst.user_id];
                         return (
                           <div
                             key={mst.$id}
@@ -1894,20 +2328,41 @@ export default function ColdChainApp({
                               </div>
                               <span className="muted" style={{ fontSize: "0.75rem" }}>
                                 {entityMap[mst.entity_id]?.name || mst.entity_id} · {bcnCount}{" "}
-                                beacon{bcnCount === 1 ? "" : "s"}
+                                beacon{bcnCount === 1 ? "" : "s"} · User:{" "}
+                                {linkedUser ? linkedUser.name : "Unassigned"}
                               </span>
                             </div>
                             {canManageDevices && (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-danger"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDeleteRecord("masters", mst.$id);
-                                }}
+                              <div
+                                className="photo-actions"
+                                onClick={(e) => e.stopPropagation()}
                               >
-                                Remove
-                              </button>
+                                <select
+                                  aria-label={`Link Bridge ${mst.name} to User`}
+                                  className="cc-inline-select"
+                                  disabled={busyAction === `assign-brg-${mst.$id}`}
+                                  value={mst.user_id || ""}
+                                  onChange={(e) =>
+                                    handleAssignBridgeUser(mst.$id, e.target.value)
+                                  }
+                                >
+                                  <option value="">Unassigned</option>
+                                  {(overview.users || [])
+                                    .filter((u) => !mst.org_id || !u.org_id || u.org_id === mst.org_id)
+                                    .map((u) => (
+                                      <option key={u.$id} value={u.$id}>
+                                        {u.name} ({USER_ROLES[u.role]?.label || u.role})
+                                      </option>
+                                    ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-danger"
+                                  onClick={() => handleDeleteRecord("masters", mst.$id)}
+                                >
+                                  Remove
+                                </button>
+                              </div>
                             )}
                           </div>
                         );
@@ -1943,29 +2398,53 @@ export default function ColdChainApp({
                           : "Pair a Bridge first."}
                       </div>
                     ) : (
-                      visibleDirBeacons.map((bcn) => (
-                        <div key={bcn.$id} className="cc-list-item">
-                          <div>
+                      visibleDirBeacons.map((bcn) => {
+                        const linkedUser = userMap[bcn.user_id];
+                        return (
+                          <div key={bcn.$id} className="cc-list-item">
                             <div>
-                              {bcn.name} ({bcn.mac_address})
+                              <div>
+                                {bcn.name} ({bcn.mac_address})
+                              </div>
+                              <span className="muted" style={{ fontSize: "0.75rem" }}>
+                                {masterMap[bcn.master_id]?.device_uid || bcn.master_id} →{" "}
+                                {entityMap[bcn.entity_id]?.name || ""} · {bcn.min_temp_c}–
+                                {bcn.max_temp_c}°C · User:{" "}
+                                {linkedUser ? linkedUser.name : "Unassigned"}
+                              </span>
                             </div>
-                            <span className="muted" style={{ fontSize: "0.75rem" }}>
-                              {masterMap[bcn.master_id]?.device_uid || bcn.master_id} →{" "}
-                              {entityMap[bcn.entity_id]?.name || ""} · {bcn.min_temp_c}–
-                              {bcn.max_temp_c}°C
-                            </span>
+                            {canManageDevices && (
+                              <div className="photo-actions">
+                                <select
+                                  aria-label={`Link Beacon ${bcn.name} to User`}
+                                  className="cc-inline-select"
+                                  disabled={busyAction === `assign-bcn-${bcn.$id}`}
+                                  value={bcn.user_id || ""}
+                                  onChange={(e) =>
+                                    handleAssignBeaconUser(bcn.$id, e.target.value)
+                                  }
+                                >
+                                  <option value="">Unassigned</option>
+                                  {(overview.users || [])
+                                    .filter((u) => !bcn.org_id || !u.org_id || u.org_id === bcn.org_id)
+                                    .map((u) => (
+                                      <option key={u.$id} value={u.$id}>
+                                        {u.name} ({USER_ROLES[u.role]?.label || u.role})
+                                      </option>
+                                    ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-danger"
+                                  onClick={() => handleDeleteRecord("beacons", bcn.$id)}
+                                >
+                                  Remove
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          {canManageDevices && (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-danger"
-                              onClick={() => handleDeleteRecord("beacons", bcn.$id)}
-                            >
-                              Remove
-                            </button>
-                          )}
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </div>
@@ -2102,15 +2581,21 @@ export default function ColdChainApp({
               <div className="cc-list">
                 {(overview.users || []).map((u) => {
                   const uRole = normalizeRole(u.role);
+                  const linkedBridges = overview.masters.filter((m) => m.user_id === u.$id);
+                  const linkedBeacons = overview.beacons.filter((b) => b.user_id === u.$id);
                   const canDeleteThisUser =
                     u.$id !== activeUser?.$id &&
                     (isDeveloper ||
                       (isAdmin && uRole !== "developer") ||
                       (isSupervisor && uRole === "user"));
+                  const canResetThisUser =
+                    isDeveloper ||
+                    (isAdmin && uRole !== "developer") ||
+                    (isSupervisor && uRole === "user");
                   return (
                     <div key={u.$id} className="cc-list-item">
                       <div>
-                        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                           <strong>{u.name}</strong>
                           <span className={`cc-role-badge ${uRole}`}>
                             {USER_ROLES[uRole]?.label || uRole}
@@ -2122,17 +2607,32 @@ export default function ColdChainApp({
                           {u.entity_id
                             ? ` · Entity: ${entityMap[u.entity_id]?.name || u.entity_id}`
                             : ""}
+                          {` · Linked: ${linkedBridges.length} Bridge${linkedBridges.length === 1 ? "" : "s"}, ${linkedBeacons.length} Beacon${linkedBeacons.length === 1 ? "" : "s"}`}
                         </span>
                       </div>
-                      {canDeleteThisUser && (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={() => handleDeleteTeamUser(u.$id)}
-                        >
-                          Remove
-                        </button>
-                      )}
+                      <div className="photo-actions">
+                        {canResetThisUser && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={() => {
+                              setResetPwUser(u);
+                              setResetPwValue("");
+                            }}
+                          >
+                            Reset PW
+                          </button>
+                        )}
+                        {canDeleteThisUser && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={() => handleDeleteTeamUser(u.$id)}
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -2967,6 +3467,22 @@ Body:
                       </select>
                     </label>
                     <label className="field">
+                      <span>Link to User (optional)</span>
+                      <select
+                        value={masterForm.user_id}
+                        onChange={(e) =>
+                          setMasterForm((p) => ({ ...p, user_id: e.target.value }))
+                        }
+                      >
+                        <option value="">Unassigned</option>
+                        {(overview.users || []).map((u) => (
+                          <option key={u.$id} value={u.$id}>
+                            {u.name} ({USER_ROLES[u.role]?.label || u.role})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">
                       <span>Bridge Name *</span>
                       <input
                         type="text"
@@ -3088,6 +3604,22 @@ config_url: ${config.backendUrl.replace(/\/+$/, "")}/coldchain/bridge/config?dev
                             </option>
                           );
                         })}
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span>Link to User (optional, defaults to Bridge user)</span>
+                      <select
+                        value={beaconForm.user_id}
+                        onChange={(e) =>
+                          setBeaconForm((p) => ({ ...p, user_id: e.target.value }))
+                        }
+                      >
+                        <option value="">Inherit from Bridge / Unassigned</option>
+                        {(overview.users || []).map((u) => (
+                          <option key={u.$id} value={u.$id}>
+                            {u.name} ({USER_ROLES[u.role]?.label || u.role})
+                          </option>
+                        ))}
                       </select>
                     </label>
                     <label className="field">
@@ -3374,6 +3906,199 @@ config_url: ${config.backendUrl.replace(/\/+$/, "")}/coldchain/bridge/config?dev
                   : authMode === "login"
                     ? "Sign In"
                     : "Create Account"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {accountModalOpen && activeUser && (
+        <div className="modal-backdrop" onClick={() => setAccountModalOpen(false)}>
+          <div className="modal-card cc-modal-wide" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header panel-header">
+              <div>
+                <h2>Account &amp; Linked Hardware</h2>
+                <p className="modal-subtitle">
+                  {activeUser.email} ·{" "}
+                  {USER_ROLES[effectiveRole]?.label || effectiveRole}
+                  {activeOrg ? ` · ${activeOrg.name}` : ""}
+                  {activeEntity ? ` · ${activeEntity.name}` : ""}
+                </p>
+              </div>
+              <button
+                className="btn btn-sm btn-ghost"
+                type="button"
+                onClick={() => setAccountModalOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="cc-dev-callout">
+                <strong>Linked Hardware Summary</strong>
+                <span>
+                  Bridges assigned to you:{" "}
+                  <strong>
+                    {overview.masters.filter((m) => m.user_id === activeUser.$id).length}
+                  </strong>{" "}
+                  · Beacons assigned to you:{" "}
+                  <strong>
+                    {overview.beacons.filter((b) => b.user_id === activeUser.$id).length}
+                  </strong>
+                </span>
+              </div>
+
+              <form className="cc-form" onSubmit={handleProfileSave}>
+                <strong style={{ fontSize: "0.86rem" }}>Profile Details</strong>
+                <div className="field-row">
+                  <label className="field">
+                    <span>Full Name *</span>
+                    <input
+                      type="text"
+                      required
+                      value={profileForm.name}
+                      onChange={(e) =>
+                        setProfileForm((p) => ({ ...p, name: e.target.value }))
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Phone (+91)</span>
+                    <input
+                      type="tel"
+                      value={profileForm.phone}
+                      onChange={(e) =>
+                        setProfileForm((p) => ({ ...p, phone: e.target.value }))
+                      }
+                    />
+                  </label>
+                </div>
+                <button
+                  type="submit"
+                  className="btn btn-sm btn-accent"
+                  disabled={busyAction === "profile"}
+                >
+                  {busyAction === "profile" ? "Saving..." : "Update Profile"}
+                </button>
+              </form>
+
+              <form
+                className="cc-form"
+                style={{ paddingTop: "10px", borderTop: "1px solid var(--border-subtle)" }}
+                onSubmit={handlePasswordChange}
+              >
+                <strong style={{ fontSize: "0.86rem" }}>Change Password</strong>
+                <label className="field">
+                  <span>Current Password *</span>
+                  <input
+                    type="password"
+                    required
+                    value={pwForm.current_password}
+                    onChange={(e) =>
+                      setPwForm((p) => ({ ...p, current_password: e.target.value }))
+                    }
+                  />
+                </label>
+                <div className="field-row">
+                  <label className="field">
+                    <span>New Password (min 6 chars) *</span>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={pwForm.new_password}
+                      onChange={(e) =>
+                        setPwForm((p) => ({ ...p, new_password: e.target.value }))
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Confirm New Password *</span>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={pwForm.confirm_password}
+                      onChange={(e) =>
+                        setPwForm((p) => ({ ...p, confirm_password: e.target.value }))
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="cc-flow-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    onClick={() => {
+                      setAccountModalOpen(false);
+                      handleSignOut();
+                    }}
+                  >
+                    Sign Out
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-sm btn-accent"
+                    disabled={busyAction === "password"}
+                  >
+                    {busyAction === "password" ? "Updating..." : "Update Password"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {resetPwUser && (
+        <div className="modal-backdrop" onClick={() => setResetPwUser(null)}>
+          <form
+            className="modal-card"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleResetUserPassword}
+          >
+            <div className="modal-header panel-header">
+              <div>
+                <h2>Reset Password</h2>
+                <p className="modal-subtitle">
+                  Set a new password for {resetPwUser.name} ({resetPwUser.email})
+                </p>
+              </div>
+              <button
+                className="btn btn-sm btn-ghost"
+                type="button"
+                onClick={() => setResetPwUser(null)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="modal-body">
+              <label className="field">
+                <span>New Password (min 6 chars) *</span>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={resetPwValue}
+                  onChange={(e) => setResetPwValue(e.target.value)}
+                  placeholder="••••••••"
+                />
+              </label>
+            </div>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setResetPwUser(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-accent"
+                disabled={busyAction === "reset-pw"}
+              >
+                {busyAction === "reset-pw" ? "Saving..." : "Save Password"}
               </button>
             </div>
           </form>
