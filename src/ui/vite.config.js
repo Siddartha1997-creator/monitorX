@@ -10,15 +10,15 @@ export default defineConfig({
       srcDir: "src",
       filename: "sw.js",
       registerType: "autoUpdate",
-      includeAssets: ["monitorex-logo.png", "icon-192.png", "icon-512.png"],
+      includeAssets: ["thermarex-logo.png", "icon-192.png", "icon-512.png"],
       devOptions: {
         enabled: true,
         type: "module"
       },
       manifest: {
-        name: "monitoREX",
-        short_name: "monitoREX",
-        description: "monitoREX Bridge & Beacon temperature telemetry PWA",
+        name: "ThermaRex",
+        short_name: "ThermaRex",
+        description: "ThermaRex Bridge & Beacon temperature telemetry PWA",
         start_url: "./",
         scope: "./",
         display: "standalone",

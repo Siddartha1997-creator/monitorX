@@ -47,7 +47,7 @@ const NAV_ITEMS = [
   { id: "hardware", label: "Bridge & Beacon Setup", icon: "📡" }
 ];
 
-function getInitials(name, fallback = "MR") {
+function getInitials(name, fallback = "TR") {
   const parts = String(name || "")
     .trim()
     .split(/\s+/)
@@ -59,7 +59,7 @@ function getInitials(name, fallback = "MR") {
 function TRexLogoMark() {
   return (
     <span className="cc-brand-mark" aria-hidden="true">
-      <img src="./monitorex-logo.png" alt="monitoREX" />
+      <img src="./thermarex-logo.png" alt="ThermaRex" />
     </span>
   );
 }
@@ -478,7 +478,7 @@ export default function ColdChainApp({
       setToast(
         authMode === "login"
           ? `Signed in as ${data.user.name} (${USER_ROLES[data.user.role]?.label || data.user.role})`
-          : `Welcome to monitoREX, ${data.user.name}!`
+          : `Welcome to ThermaRex, ${data.user.name}!`
       );
       await loadOverview();
     } catch (err) {
@@ -881,7 +881,7 @@ export default function ColdChainApp({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `monitorex-audit-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `thermarex-audit-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -911,7 +911,7 @@ export default function ColdChainApp({
       >
         <div className="modal-header panel-header">
           <div>
-            <h2>monitoREX Backend Settings</h2>
+            <h2>ThermaRex Backend Settings</h2>
             <p className="modal-subtitle">
               Connect to your Appwrite Function or toggle Local Sandbox
             </p>
@@ -984,7 +984,7 @@ export default function ColdChainApp({
               onClick={async () => {
                 try {
                   await syncColdChainTables(cfgDraft);
-                  setToast("monitoREX Appwrite tables & columns synced!");
+                  setToast("ThermaRex Appwrite tables & columns synced!");
                 } catch (err) {
                   setError(err.message || "Schema sync failed");
                 }
@@ -1025,7 +1025,7 @@ export default function ColdChainApp({
           <div className="cc-brand">
             <TRexLogoMark />
             <span>
-              monito<span className="cc-brand-rex">REX</span>
+              Therma<span className="cc-brand-rex">Rex</span>
             </span>
           </div>
           <div className="cc-topbar-right">
@@ -1074,7 +1074,7 @@ export default function ColdChainApp({
                 ? "Initial Developer Setup"
                 : authMode === "register"
                   ? "Create Organization"
-                  : "Sign in to monitoREX"}
+                  : "Sign in to ThermaRex"}
             </h1>
             <p className="muted" style={{ margin: "6px 0 0", fontSize: "0.84rem" }}>
               Role-based access for Developer (all orgs), Org Admin (full org), Supervisor
@@ -1281,7 +1281,7 @@ export default function ColdChainApp({
         </main>
 
         <footer style={{ textAlign: "center", fontSize: "0.75rem" }} className="muted">
-          monitoREX · Multi-Organization Bridge &amp; Beacon Telemetry Platform
+          ThermaRex · Multi-Organization Bridge &amp; Beacon Telemetry Platform
         </footer>
         {settingsModal}
       </div>
@@ -1304,12 +1304,12 @@ export default function ColdChainApp({
           <button
             type="button"
             className="cc-brand"
-            title="monitoREX"
+            title="ThermaRex"
             onClick={() => navigateTab("monitor")}
           >
             <TRexLogoMark />
             <span className="cc-brand-text">
-              monito<span className="cc-brand-rex">REX</span>
+              Therma<span className="cc-brand-rex">Rex</span>
             </span>
           </button>
         </div>
@@ -1339,7 +1339,7 @@ export default function ColdChainApp({
                   ? `Supervisor · ${activeEntity?.name || "Assigned Entity"}`
                   : activeOrg
                     ? `${USER_ROLES[effectiveRole]?.label || effectiveRole} · ${activeOrg.name}`
-                    : USER_ROLES[effectiveRole]?.label || "monitoREX"}
+                    : USER_ROLES[effectiveRole]?.label || "ThermaRex"}
             </span>
           </span>
         </button>
@@ -1459,7 +1459,7 @@ export default function ColdChainApp({
               ☰
             </button>
             <div className="cc-breadcrumb">
-              monitoREX <span>/</span> <strong>{activeNavLabel}</strong>
+              ThermaRex <span>/</span> <strong>{activeNavLabel}</strong>
             </div>
           </div>
 
@@ -1528,7 +1528,7 @@ export default function ColdChainApp({
 
           {needRefresh && (
             <div className="sw-banner">
-              <span>A new version of monitoREX is ready.</span>
+              <span>A new version of ThermaRex is ready.</span>
               <button type="button" className="btn btn-sm btn-accent" onClick={onUpdateSW}>
                 Reload &amp; Update
               </button>
@@ -1580,7 +1580,7 @@ export default function ColdChainApp({
                   ? `Welcome back, ${activeUser.name}`
                   : activeOrg
                     ? activeOrg.name
-                    : "monitoREX Fleet Overview"}
+                    : "ThermaRex Fleet Overview"}
               </h1>
               <p className="subtitle">
                 Monitor Beacons across pharmacies, vaccine depots, and cold storages.
@@ -1727,14 +1727,32 @@ export default function ColdChainApp({
                     const ent = entityMap[beacon.entity_id];
                     const mst = masterMap[beacon.master_id];
                     const state = beacon.alert_state || "offline";
-                    const isExcursion = state === "high" || state === "low";
+                    const minAllowed = Number(beacon.min_temp_c ?? 2);
+                    const maxAllowed = Number(beacon.max_temp_c ?? 8);
                     const hasTemp =
                       beacon.last_temp_c !== null && beacon.last_temp_c !== undefined;
+                    const tempVal = hasTemp ? Number(beacon.last_temp_c) : null;
+                    const isHot =
+                      hasTemp ? tempVal > maxAllowed : state === "high";
+                    const isTooCold =
+                      hasTemp ? tempVal < minAllowed : state === "low";
+                    const isExcursion = isHot || isTooCold;
+                    const thermalTone = !hasTemp
+                      ? state === "high"
+                        ? "temp-hot"
+                        : state === "low"
+                          ? "temp-cold"
+                          : "temp-offline"
+                      : isHot
+                        ? "temp-hot"
+                        : "temp-cold";
 
                     return (
                       <article
                         key={beacon.$id}
-                        className={`cc-beacon-card ${isExcursion ? "excursion" : ""}`}
+                        className={`cc-beacon-card ${thermalTone} ${
+                          isExcursion ? "excursion" : ""
+                        }`}
                       >
                         <div className="cc-beacon-head">
                           <div>
@@ -1745,19 +1763,25 @@ export default function ColdChainApp({
                           </div>
                           <span
                             className={`pill ${
-                              isExcursion
-                                ? "pill-detected"
-                                : state === "ok"
-                                  ? "pill-live"
+                              thermalTone === "temp-hot"
+                                ? "pill-hot"
+                                : thermalTone === "temp-cold"
+                                  ? "pill-cold"
                                   : "pill-muted"
                             }`}
                           >
-                            {state.toUpperCase()}
+                            {!hasTemp && state === "offline"
+                              ? "OFFLINE"
+                              : isHot
+                                ? "HOT · HIGH"
+                                : isTooCold
+                                  ? "COLD · LOW"
+                                  : "COLD · OK"}
                           </span>
                         </div>
 
-                        <div className={`cc-temp-big ${state}`}>
-                          {hasTemp ? `${Number(beacon.last_temp_c).toFixed(2)} °C` : "-- °C"}
+                        <div className={`cc-temp-big ${thermalTone}`}>
+                          {hasTemp ? `${tempVal.toFixed(2)} °C` : "-- °C"}
                         </div>
 
                         <div className="cc-meta-row">
@@ -3443,7 +3467,7 @@ config_url: ${config.backendUrl.replace(/\/+$/, "")}/coldchain/bridge/config?dev
                       />
                     </label>
                     <div className="field">
-                      <span>monitoREX Range Presets</span>
+                      <span>ThermaRex Range Presets</span>
                       <div className="cc-preset-row">
                         {TEMP_PRESETS.map((preset) => (
                           <button
@@ -3559,7 +3583,7 @@ config_url: ${config.backendUrl.replace(/\/+$/, "")}/coldchain/bridge/config?dev
               <div>
                 <h2>{authMode === "login" ? "Sign In" : "Create Account"}</h2>
                 <p className="modal-subtitle">
-                  Access your monitoREX organization dashboard
+                  Access your ThermaRex organization dashboard
                 </p>
               </div>
               <button

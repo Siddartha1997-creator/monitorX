@@ -291,7 +291,7 @@ export default function App({
         title: "Open-app alerts enabled",
         body: "Notifications will fire when MQTT events arrive while the app is open."
       });
-      sendPresenceNotification("monitoREX Alerts Enabled", "Watching radar for new arrivals.");
+      sendPresenceNotification("ThermaRex Alerts Enabled", "Watching radar for new arrivals.");
     } else {
       setAlertBanner({
         title: "In-app alerts enabled",
@@ -338,9 +338,9 @@ export default function App({
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <img src="./monitorex-logo.png" alt="monitoREX" className="brand-icon" />
+          <img src="./thermarex-logo.png" alt="ThermaRex" className="brand-icon" />
           <div>
-            <h1>monitoREX Radar</h1>
+            <h1>ThermaRex Radar</h1>
             <p className="subtitle">HLK-LD2450 mmWave Presence &amp; Tracking</p>
           </div>
         </div>
@@ -417,7 +417,7 @@ export default function App({
               onSwitchUi?.("coldchain");
             }}
           >
-            monitoREX UI
+            ThermaRex UI
           </button>
           <button type="button" className="btn btn-ghost" onClick={() => setSettingsOpen(true)}>
             Settings
@@ -427,7 +427,7 @@ export default function App({
 
       {needRefresh && (
         <div className="sw-banner">
-          <span>A new version of monitoREX Radar is ready.</span>
+          <span>A new version of ThermaRex Radar is ready.</span>
           <button type="button" className="btn btn-sm btn-accent" onClick={onUpdateSW}>
             Reload &amp; Update
           </button>
@@ -675,7 +675,7 @@ export default function App({
                     <a
                       className="btn btn-sm btn-ghost"
                       href={activePhoto.dataUrl}
-                      download={`monitorex-${activePhoto.id}.jpg`}
+                      download={`thermarex-${activePhoto.id}.jpg`}
                     >
                       Save JPEG
                     </a>
