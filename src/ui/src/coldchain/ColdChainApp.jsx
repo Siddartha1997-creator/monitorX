@@ -12,7 +12,6 @@ import {
   assignBridgeUser,
   changeAuthPassword,
   clearAuthSession,
-  computeDemoSample,
   createTeamUser,
   deleteColdChainRecord,
   deleteTeamUser,
@@ -34,7 +33,6 @@ import {
   saveColdChainConfig,
   sendTestTelemetry,
   syncColdChainTables,
-  syncDemoToAppwrite,
   updateAuthProfile
 } from "../utils/coldChainApi";
 import "./coldchain.css";
@@ -89,9 +87,6 @@ export default function ColdChainApp({
   const [selectedUserId, setSelectedUserId] = useState("");
   const [dirEntityId, setDirEntityId] = useState("");
   const [dirBridgeId, setDirBridgeId] = useState("");
-  const [demoMode, setDemoMode] = useState(false);
-  const demoTickRef = useRef(0);
-  const demoTickInFlightRef = useRef(false);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState("");
   const [error, setError] = useState("");
@@ -191,7 +186,7 @@ export default function ColdChainApp({
   const [cfgDraft, setCfgDraft] = useState(config);
 
   const loadOverview = useCallback(async () => {
-    if (!session?.token && !demoMode) return;
+    if (!session?.token) return;
     setLoading(true);
     try {
       const data = await fetchColdChainOverview(config);
@@ -202,7 +197,7 @@ export default function ColdChainApp({
         beacons: data.beacons || [],
         logs: data.logs || [],
         users: data.users || [],
-        role: normalizeRole(data.role || session?.user?.role || "developer"),
+        role: normalizeRole(data.role || session?.user?.role || "user"),
         scoped_org_id: data.scoped_org_id || "",
         scoped_entity_id: data.scoped_entity_id || ""
       });
@@ -212,107 +207,7 @@ export default function ColdChainApp({
     } finally {
       setLoading(false);
     }
-  }, [config, demoMode, session?.token, session?.user?.role]);
-
-  const sendNextDemoTelemetry = useCallback(async () => {
-    if (demoTickInFlightRef.current || !overview.beacons.length) return;
-    const beacon = overview.beacons[demoTickRef.current % overview.beacons.length];
-    const master = overview.masters.find((m) => m.$id === beacon?.master_id);
-    if (!beacon || !master) return;
-    demoTickRef.current += 1;
-    const sample = computeDemoSample(beacon, demoTickRef.current);
-    demoTickInFlightRef.current = true;
-    try {
-      await sendTestTelemetry(config, {
-        master,
-        beacon,
-        temperatureC: sample.temperatureC,
-        humidity: sample.humidity,
-        rssi: sample.rssi
-      });
-      await loadOverview();
-    } catch (err) {
-      setError(err.message || "Demo telemetry push failed");
-    } finally {
-      demoTickInFlightRef.current = false;
-    }
-  }, [config, overview.beacons, overview.masters, loadOverview]);
-
-  useEffect(() => {
-    if (!demoMode || !overview.beacons.length) return undefined;
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") {
-        sendNextDemoTelemetry();
-      }
-    }, 4000);
-    return () => clearInterval(timer);
-  }, [demoMode, overview.beacons.length, sendNextDemoTelemetry]);
-
-  const toggleDemoMode = () => {
-    if (!demoMode) {
-      demoTickRef.current = 0;
-      setDemoMode(true);
-      setError("");
-      setToast("Demo Mode active — click Demo Sync to insert sample fleet into Appwrite");
-      loadOverview();
-    } else {
-      setDemoMode(false);
-      setToast("Demo Mode turned off");
-    }
-  };
-
-  const handleDemoSync = async () => {
-    setBusyAction("demo-sync");
-    setError("");
-    try {
-      const res = await syncDemoToAppwrite(config, {
-        role: normalizeRole(overview.role || session?.user?.role || "developer"),
-        overview
-      });
-      const c = res?.created || {};
-      setToast(
-        `Appwrite synced: +${c.orgs || 0} orgs, +${c.entities || 0} entities, +${c.bridges || 0} bridges, +${c.beacons || 0} beacons, +${c.logs || 0} logs`
-      );
-      await loadOverview();
-    } catch (err) {
-      setError(err.message || "Demo sync to Appwrite failed");
-    } finally {
-      setBusyAction("");
-    }
-  };
-
-  const handleDemoBurst = async (count = 4) => {
-    if (!overview.beacons.length) {
-      setToast("No Beacons yet — click Demo Sync first to insert demo fleet into Appwrite");
-      return;
-    }
-    setBusyAction("demo-burst");
-    setError("");
-    try {
-      let sent = 0;
-      for (let i = 0; i < count; i += 1) {
-        const beacon = overview.beacons[(demoTickRef.current + i) % overview.beacons.length];
-        const master = overview.masters.find((m) => m.$id === beacon?.master_id);
-        if (!beacon || !master) continue;
-        demoTickRef.current += 1;
-        const sample = computeDemoSample(beacon, demoTickRef.current);
-        await sendTestTelemetry(config, {
-          master,
-          beacon,
-          temperatureC: sample.temperatureC,
-          humidity: sample.humidity,
-          rssi: sample.rssi
-        });
-        sent += 1;
-      }
-      setToast(`Inserted ${sent} telemetry readings into Appwrite`);
-      await loadOverview();
-    } catch (err) {
-      setError(err.message || "Failed to push demo telemetry");
-    } finally {
-      setBusyAction("");
-    }
-  };
+  }, [config, session?.token, session?.user?.role]);
 
   useEffect(() => {
     fetchAuthStatus(config)
@@ -324,11 +219,6 @@ export default function ColdChainApp({
         });
         if (st && st.has_developer === false) {
           setAuthMode("developer");
-          setAuthForm((p) => ({
-            ...p,
-            name: p.name || "Siddartha Suthraye",
-            email: p.email || "siddartha@monitorx.in"
-          }));
         }
       })
       .catch(() => {
@@ -347,7 +237,7 @@ export default function ColdChainApp({
   }, [config]);
 
   useEffect(() => {
-    if (!session?.token || demoMode) return undefined;
+    if (!session?.token) return undefined;
     loadOverview();
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") {
@@ -355,7 +245,7 @@ export default function ColdChainApp({
       }
     }, 15000);
     return () => clearInterval(timer);
-  }, [loadOverview, session?.token, demoMode]);
+  }, [loadOverview, session?.token]);
 
   useEffect(() => {
     if (!masterForm.entity_id && overview.entities.length > 0) {
@@ -467,9 +357,7 @@ export default function ColdChainApp({
   );
 
   const activeUser = session?.user || null;
-  const effectiveRole = normalizeRole(
-    overview.role || session?.user?.role || (demoMode ? "developer" : "user")
-  );
+  const effectiveRole = normalizeRole(overview.role || session?.user?.role || "user");
   const isDeveloper = effectiveRole === "developer";
   const isAdmin = effectiveRole === "admin";
   const isSupervisor = effectiveRole === "supervisor";
@@ -1075,7 +963,7 @@ export default function ColdChainApp({
     </div>
   ) : null;
 
-  if (!activeUser && !demoMode) {
+  if (!activeUser) {
     const showDevSetup = authStatus.checked && !authStatus.has_developer;
     return (
       <div className="cc-login-page">
@@ -1108,9 +996,6 @@ export default function ColdChainApp({
               }}
             >
               Backend &amp; Sandbox
-            </button>
-            <button type="button" className="btn btn-sm btn-accent" onClick={toggleDemoMode}>
-              Try Demo Mode
             </button>
             <button
               type="button"
@@ -1205,7 +1090,7 @@ export default function ColdChainApp({
                     required
                     value={authForm.name}
                     onChange={(e) => setAuthForm((p) => ({ ...p, name: e.target.value }))}
-                    placeholder="Siddartha Suthraye"
+                    placeholder="Your full name"
                   />
                 </label>
                 <label className="field">
@@ -1214,7 +1099,7 @@ export default function ColdChainApp({
                     type="tel"
                     value={authForm.phone}
                     onChange={(e) => setAuthForm((p) => ({ ...p, phone: e.target.value }))}
-                    placeholder="+91 9876543210"
+                    placeholder="+91 9800000000"
                   />
                 </label>
               </>
@@ -1227,7 +1112,7 @@ export default function ColdChainApp({
                 required
                 value={authForm.email}
                 onChange={(e) => setAuthForm((p) => ({ ...p, email: e.target.value }))}
-                placeholder="siddartha@monitorx.in"
+                placeholder="you@company.com"
               />
             </label>
 
@@ -1274,7 +1159,7 @@ export default function ColdChainApp({
                     required
                     value={authForm.org_name}
                     onChange={(e) => setAuthForm((p) => ({ ...p, org_name: e.target.value }))}
-                    placeholder="e.g. Apollo Healthcare South"
+                    placeholder="e.g. Acme Pharma Pvt Ltd"
                   />
                 </label>
                 <div className="field-row">
@@ -1338,209 +1223,13 @@ export default function ColdChainApp({
             <span className="muted" style={{ fontSize: "0.76rem" }}>
               {config.sandboxMode ? "Local Sandbox Active" : `API: ${config.backendUrl}`}
             </span>
-            <button type="button" className="btn btn-sm btn-ghost" onClick={toggleDemoMode}>
-              Preview in Demo Mode →
-            </button>
           </div>
         </main>
 
         <footer style={{ textAlign: "center", fontSize: "0.75rem" }} className="muted">
           monitorX · Multi-Organization Bridge &amp; Beacon Telemetry Platform
         </footer>
-        {accountModalOpen && activeUser && (
-        <div className="modal-backdrop" onClick={() => setAccountModalOpen(false)}>
-          <div className="modal-card cc-modal-wide" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header panel-header">
-              <div>
-                <h2>Account &amp; Linked Hardware</h2>
-                <p className="modal-subtitle">
-                  {activeUser.email} ·{" "}
-                  {USER_ROLES[effectiveRole]?.label || effectiveRole}
-                  {activeOrg ? ` · ${activeOrg.name}` : ""}
-                  {activeEntity ? ` · ${activeEntity.name}` : ""}
-                </p>
-              </div>
-              <button
-                className="btn btn-sm btn-ghost"
-                type="button"
-                onClick={() => setAccountModalOpen(false)}
-              >
-                Close
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="cc-dev-callout">
-                <strong>Linked Hardware Summary</strong>
-                <span>
-                  Bridges assigned to you:{" "}
-                  <strong>
-                    {overview.masters.filter((m) => m.user_id === activeUser.$id).length}
-                  </strong>{" "}
-                  · Beacons assigned to you:{" "}
-                  <strong>
-                    {overview.beacons.filter((b) => b.user_id === activeUser.$id).length}
-                  </strong>
-                </span>
-              </div>
-
-              <form className="cc-form" onSubmit={handleProfileSave}>
-                <strong style={{ fontSize: "0.86rem" }}>Profile Details</strong>
-                <div className="field-row">
-                  <label className="field">
-                    <span>Full Name *</span>
-                    <input
-                      type="text"
-                      required
-                      value={profileForm.name}
-                      onChange={(e) =>
-                        setProfileForm((p) => ({ ...p, name: e.target.value }))
-                      }
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Phone (+91)</span>
-                    <input
-                      type="tel"
-                      value={profileForm.phone}
-                      onChange={(e) =>
-                        setProfileForm((p) => ({ ...p, phone: e.target.value }))
-                      }
-                    />
-                  </label>
-                </div>
-                <button
-                  type="submit"
-                  className="btn btn-sm btn-accent"
-                  disabled={busyAction === "profile"}
-                >
-                  {busyAction === "profile" ? "Saving..." : "Update Profile"}
-                </button>
-              </form>
-
-              <form
-                className="cc-form"
-                style={{ paddingTop: "10px", borderTop: "1px solid var(--border-subtle)" }}
-                onSubmit={handlePasswordChange}
-              >
-                <strong style={{ fontSize: "0.86rem" }}>Change Password</strong>
-                <label className="field">
-                  <span>Current Password *</span>
-                  <input
-                    type="password"
-                    required
-                    value={pwForm.current_password}
-                    onChange={(e) =>
-                      setPwForm((p) => ({ ...p, current_password: e.target.value }))
-                    }
-                  />
-                </label>
-                <div className="field-row">
-                  <label className="field">
-                    <span>New Password (min 6 chars) *</span>
-                    <input
-                      type="password"
-                      required
-                      minLength={6}
-                      value={pwForm.new_password}
-                      onChange={(e) =>
-                        setPwForm((p) => ({ ...p, new_password: e.target.value }))
-                      }
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Confirm New Password *</span>
-                    <input
-                      type="password"
-                      required
-                      minLength={6}
-                      value={pwForm.confirm_password}
-                      onChange={(e) =>
-                        setPwForm((p) => ({ ...p, confirm_password: e.target.value }))
-                      }
-                    />
-                  </label>
-                </div>
-                <div className="cc-flow-actions">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-danger"
-                    onClick={() => {
-                      setAccountModalOpen(false);
-                      handleSignOut();
-                    }}
-                  >
-                    Sign Out
-                  </button>
-                  <button
-                    type="submit"
-                    className="btn btn-sm btn-accent"
-                    disabled={busyAction === "password"}
-                  >
-                    {busyAction === "password" ? "Updating..." : "Update Password"}
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {resetPwUser && (
-        <div className="modal-backdrop" onClick={() => setResetPwUser(null)}>
-          <form
-            className="modal-card"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleResetUserPassword}
-          >
-            <div className="modal-header panel-header">
-              <div>
-                <h2>Reset Password</h2>
-                <p className="modal-subtitle">
-                  Set a new password for {resetPwUser.name} ({resetPwUser.email})
-                </p>
-              </div>
-              <button
-                className="btn btn-sm btn-ghost"
-                type="button"
-                onClick={() => setResetPwUser(null)}
-              >
-                Close
-              </button>
-            </div>
-            <div className="modal-body">
-              <label className="field">
-                <span>New Password (min 6 chars) *</span>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={resetPwValue}
-                  onChange={(e) => setResetPwValue(e.target.value)}
-                  placeholder="••••••••"
-                />
-              </label>
-            </div>
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => setResetPwUser(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="btn btn-accent"
-                disabled={busyAction === "reset-pw"}
-              >
-                {busyAction === "reset-pw" ? "Saving..." : "Save Password"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {settingsModal}
+        {settingsModal}
       </div>
     );
   }
@@ -1679,7 +1368,7 @@ export default function ColdChainApp({
 
           <div className="cc-sidebar-footer">
             <span className="cc-footer-label">
-              {demoMode ? "Demo Live" : config.sandboxMode ? "Sandbox Mode" : "Appwrite India"}
+              {config.sandboxMode ? "Sandbox Mode" : "Appwrite India"}
             </span>
             {activeUser ? (
               <button
@@ -1771,69 +1460,17 @@ export default function ColdChainApp({
               ))}
             </div>
 
-            <button
-              type="button"
-              className={`btn btn-sm ${demoMode ? "btn-accent" : "btn-ghost"}`}
-              onClick={toggleDemoMode}
-            >
-              {demoMode ? "Demo: On" : "Demo"}
-            </button>
-
-            {demoMode && (
-              <button
-                type="button"
-                className="btn btn-sm btn-accent"
-                disabled={busyAction === "demo-sync"}
-                onClick={handleDemoSync}
-              >
-                {busyAction === "demo-sync" ? "Syncing..." : "Demo Sync"}
-              </button>
-            )}
-
             <span
               className={`pill ${
-                demoMode || config.sandboxMode
-                  ? "pill-demo"
-                  : error
-                    ? "pill-error"
-                    : "pill-live"
+                config.sandboxMode ? "pill-demo" : error ? "pill-error" : "pill-live"
               }`}
             >
-              {demoMode ? "DEMO → APPWRITE" : config.sandboxMode ? "SANDBOX" : error ? "OFFLINE" : "LIVE"}
+              {config.sandboxMode ? "SANDBOX" : error ? "OFFLINE" : "LIVE"}
             </span>
           </div>
         </header>
 
         <main className="cc-content">
-          {demoMode && (
-            <div className="cc-demo-bar">
-              <div>
-                <strong>Demo Mode (Appwrite TablesDB)</strong>{" "}
-                <span className="muted" style={{ fontSize: "0.8rem" }}>
-                  Click Demo Sync to insert sample orgs, entities, bridges, beacons &amp; logs into
-                  Appwrite; live readings stream every 4s.
-                </span>
-              </div>
-              <div className="cc-demo-roles">
-                <button
-                  type="button"
-                  className="btn btn-sm btn-accent"
-                  disabled={busyAction === "demo-sync"}
-                  onClick={handleDemoSync}
-                >
-                  {busyAction === "demo-sync" ? "Syncing..." : "Demo Sync to Appwrite"}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  disabled={busyAction === "demo-burst" || !overview.beacons.length}
-                  onClick={() => handleDemoBurst(4)}
-                >
-                  {busyAction === "demo-burst" ? "Sending..." : "+ Push 4 Telemetry Rows"}
-                </button>
-              </div>
-            </div>
-          )}
 
           {needRefresh && (
             <div className="sw-banner">
@@ -1975,16 +1612,6 @@ export default function ColdChainApp({
                   </span>
                 </div>
                 <div className="photo-actions">
-                  {demoMode && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-accent"
-                      disabled={busyAction === "demo-burst" || !overview.beacons.length}
-                      onClick={() => handleDemoBurst(4)}
-                    >
-                      + Push 4 Telemetry Rows
-                    </button>
-                  )}
                   <select
                     value={selectedEntityId}
                     onChange={(e) => setSelectedEntityId(e.target.value)}
@@ -2660,7 +2287,7 @@ export default function ColdChainApp({
                       required
                       value={orgForm.name}
                       onChange={(e) => setOrgForm((p) => ({ ...p, name: e.target.value }))}
-                      placeholder="e.g. MedPlus Karnataka"
+                      placeholder="e.g. Acme Pharma Group"
                     />
                   </label>
                   <label className="field">
@@ -3322,7 +2949,7 @@ Body:
                         onChange={(e) =>
                           setEntityForm((p) => ({ ...p, name: e.target.value }))
                         }
-                        placeholder="e.g. Sri Sai Medicos Indiranagar"
+                        placeholder="e.g. City Warehouse #1"
                       />
                     </label>
                     <label className="field">
@@ -3800,7 +3427,7 @@ config_url: ${config.backendUrl.replace(/\/+$/, "")}/coldchain/bridge/config?dev
                       required
                       value={authForm.name}
                       onChange={(e) => setAuthForm((p) => ({ ...p, name: e.target.value }))}
-                      placeholder="e.g. Siddartha S."
+                      placeholder="Full name"
                     />
                   </label>
                   <label className="field">
@@ -3848,7 +3475,7 @@ config_url: ${config.backendUrl.replace(/\/+$/, "")}/coldchain/bridge/config?dev
                       onChange={(e) =>
                         setAuthForm((p) => ({ ...p, org_name: e.target.value }))
                       }
-                      placeholder="e.g. Apollo Healthcare South"
+                      placeholder="e.g. Acme Pharma Pvt Ltd"
                     />
                   </label>
                   {authForm.org_name.trim() && (
