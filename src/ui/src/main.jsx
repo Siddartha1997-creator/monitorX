@@ -27,8 +27,8 @@ function Root() {
   useEffect(() => {
     document.title =
       uiMode === "radar"
-        ? "monitorX Radar — LD2450 Live Monitor"
-        : "monitorX — Facility & Temperature Telemetry";
+        ? "monitoREX Radar — LD2450 Live Monitor"
+        : "monitoREX — Facility & Temperature Telemetry";
   }, [uiMode]);
 
   useEffect(() => {

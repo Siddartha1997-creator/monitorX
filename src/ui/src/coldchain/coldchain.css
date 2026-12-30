@@ -42,21 +42,38 @@
 
 .cc-brand-mark {
   display: grid;
-  width: 34px;
-  height: 34px;
+  width: 38px;
+  height: 38px;
   flex-shrink: 0;
   place-items: center;
-  color: #ffffff;
-  background: #2f725c;
-  border-radius: 11px;
-  transform: rotate(-6deg);
-  font-size: 0.92rem;
-  font-weight: 800;
+  padding: 2px;
+  background: #f6f7f4;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.14);
+}
+
+.cc-brand-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
 }
 
 .cc-brand-light {
   color: var(--muted);
   font-weight: 600;
+}
+
+.cc-brand-rex {
+  color: #2f725c;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+[data-theme="dark"] .cc-brand-rex {
+  color: #4ef0aa;
 }
 
 .cc-profile-switch {

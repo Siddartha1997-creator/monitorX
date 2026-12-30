@@ -47,13 +47,21 @@ const NAV_ITEMS = [
   { id: "hardware", label: "Bridge & Beacon Setup", icon: "📡" }
 ];
 
-function getInitials(name, fallback = "MX") {
+function getInitials(name, fallback = "MR") {
   const parts = String(name || "")
     .trim()
     .split(/\s+/)
     .filter(Boolean);
   if (!parts.length) return fallback;
   return (parts[0][0] + (parts[1]?.[0] || "")).toUpperCase();
+}
+
+function TRexLogoMark() {
+  return (
+    <span className="cc-brand-mark" aria-hidden="true">
+      <img src="./monitorex-logo.png" alt="monitoREX" />
+    </span>
+  );
 }
 
 export default function ColdChainApp({
@@ -71,6 +79,7 @@ export default function ColdChainApp({
   const [analyticsBeaconId, setAnalyticsBeaconId] = useState("");
   const [registerModalOpen, setRegisterModalOpen] = useState(false);
   const [registerStep, setRegisterStep] = useState(1);
+  const [registerCreatingOrg, setRegisterCreatingOrg] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [overview, setOverview] = useState({
     orgs: [],
@@ -399,6 +408,14 @@ export default function ColdChainApp({
   const openRegisterModal = (step = 1, { entityId = "", bridgeId = "" } = {}) => {
     const allowedStart =
       step === 1 && !canManageEntities ? (canManageDevices ? 2 : 3) : step;
+    const defaultOrgId =
+      overview.scoped_org_id ||
+      entityForm.org_id ||
+      config.activeOrgId ||
+      (overview.orgs.length === 1 ? overview.orgs[0].$id : "");
+    if (defaultOrgId) {
+      setEntityForm((p) => ({ ...p, org_id: defaultOrgId }));
+    }
     const targetEntityId =
       overview.scoped_entity_id ||
       entityId ||
@@ -414,6 +431,7 @@ export default function ColdChainApp({
     if (targetBridgeId) {
       setBeaconForm((p) => ({ ...p, master_id: targetBridgeId }));
     }
+    setRegisterCreatingOrg(false);
     setRegisterStep(allowedStart);
     setRegisterModalOpen(true);
     setMobileMenuOpen(false);
@@ -460,7 +478,7 @@ export default function ColdChainApp({
       setToast(
         authMode === "login"
           ? `Signed in as ${data.user.name} (${USER_ROLES[data.user.role]?.label || data.user.role})`
-          : `Welcome to monitorX, ${data.user.name}!`
+          : `Welcome to monitoREX, ${data.user.name}!`
       );
       await loadOverview();
     } catch (err) {
@@ -660,14 +678,50 @@ export default function ColdChainApp({
     }
   };
 
+  const handleInlineOrgCreate = async (e) => {
+    e.preventDefault();
+    setBusyAction("inline-org");
+    setError("");
+    try {
+      const res = await registerOrganization(config, orgForm);
+      const created = res.org;
+      setLatestOrgCreds(created);
+      setToast(`Created organization: ${created.name}`);
+      setOrgForm({
+        name: "",
+        plan_tier: "starter",
+        billing_state: "Karnataka",
+        gstin: "",
+        contact_email: "",
+        contact_phone: "+91 "
+      });
+      await loadOverview();
+      if (created?.$id) {
+        setEntityForm((p) => ({ ...p, org_id: created.$id }));
+      }
+      setRegisterCreatingOrg(false);
+      setRegisterStep(1);
+    } catch (err) {
+      setError(err.message || "Failed to create organization");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
   const handleEntitySubmit = async (e) => {
     e.preventDefault();
+    const resolvedOrgId =
+      overview.scoped_org_id || entityForm.org_id || config.activeOrgId || "";
+    if (!resolvedOrgId) {
+      setError("Please select or create an Organization first");
+      return;
+    }
     setBusyAction("entity");
     setError("");
     try {
       const res = await registerEntity(config, {
         ...entityForm,
-        org_id: entityForm.org_id || config.activeOrgId || overview.scoped_org_id || ""
+        org_id: resolvedOrgId
       });
       const created = res.entity;
       setToast(`Registered entity: ${created.name}`);
@@ -827,7 +881,7 @@ export default function ColdChainApp({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `monitorx-audit-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `monitorex-audit-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -857,7 +911,7 @@ export default function ColdChainApp({
       >
         <div className="modal-header panel-header">
           <div>
-            <h2>monitorX Backend Settings</h2>
+            <h2>monitoREX Backend Settings</h2>
             <p className="modal-subtitle">
               Connect to your Appwrite Function or toggle Local Sandbox
             </p>
@@ -930,7 +984,7 @@ export default function ColdChainApp({
               onClick={async () => {
                 try {
                   await syncColdChainTables(cfgDraft);
-                  setToast("monitorX Appwrite tables & columns synced!");
+                  setToast("monitoREX Appwrite tables & columns synced!");
                 } catch (err) {
                   setError(err.message || "Schema sync failed");
                 }
@@ -969,9 +1023,9 @@ export default function ColdChainApp({
       <div className="cc-login-page">
         <header className="cc-login-topbar">
           <div className="cc-brand">
-            <span className="cc-brand-mark">mX</span>
+            <TRexLogoMark />
             <span>
-              monitor<span className="cc-brand-light">X</span>
+              monito<span className="cc-brand-rex">REX</span>
             </span>
           </div>
           <div className="cc-topbar-right">
@@ -1020,7 +1074,7 @@ export default function ColdChainApp({
                 ? "Initial Developer Setup"
                 : authMode === "register"
                   ? "Create Organization"
-                  : "Sign in to monitorX"}
+                  : "Sign in to monitoREX"}
             </h1>
             <p className="muted" style={{ margin: "6px 0 0", fontSize: "0.84rem" }}>
               Role-based access for Developer (all orgs), Org Admin (full org), Supervisor
@@ -1227,7 +1281,7 @@ export default function ColdChainApp({
         </main>
 
         <footer style={{ textAlign: "center", fontSize: "0.75rem" }} className="muted">
-          monitorX · Multi-Organization Bridge &amp; Beacon Telemetry Platform
+          monitoREX · Multi-Organization Bridge &amp; Beacon Telemetry Platform
         </footer>
         {settingsModal}
       </div>
@@ -1250,12 +1304,12 @@ export default function ColdChainApp({
           <button
             type="button"
             className="cc-brand"
-            title="monitorX"
+            title="monitoREX"
             onClick={() => navigateTab("monitor")}
           >
-            <span className="cc-brand-mark">mX</span>
+            <TRexLogoMark />
             <span className="cc-brand-text">
-              monitor<span className="cc-brand-light">X</span>
+              monito<span className="cc-brand-rex">REX</span>
             </span>
           </button>
         </div>
@@ -1285,7 +1339,7 @@ export default function ColdChainApp({
                   ? `Supervisor · ${activeEntity?.name || "Assigned Entity"}`
                   : activeOrg
                     ? `${USER_ROLES[effectiveRole]?.label || effectiveRole} · ${activeOrg.name}`
-                    : USER_ROLES[effectiveRole]?.label || "monitorX"}
+                    : USER_ROLES[effectiveRole]?.label || "monitoREX"}
             </span>
           </span>
         </button>
@@ -1405,7 +1459,7 @@ export default function ColdChainApp({
               ☰
             </button>
             <div className="cc-breadcrumb">
-              monitorX <span>/</span> <strong>{activeNavLabel}</strong>
+              monitoREX <span>/</span> <strong>{activeNavLabel}</strong>
             </div>
           </div>
 
@@ -1474,7 +1528,7 @@ export default function ColdChainApp({
 
           {needRefresh && (
             <div className="sw-banner">
-              <span>A new version of monitorX is ready.</span>
+              <span>A new version of monitoREX is ready.</span>
               <button type="button" className="btn btn-sm btn-accent" onClick={onUpdateSW}>
                 Reload &amp; Update
               </button>
@@ -1526,7 +1580,7 @@ export default function ColdChainApp({
                   ? `Welcome back, ${activeUser.name}`
                   : activeOrg
                     ? activeOrg.name
-                    : "monitorX Fleet Overview"}
+                    : "monitoREX Fleet Overview"}
               </h1>
               <p className="subtitle">
                 Monitor Beacons across pharmacies, vaccine depots, and cold storages.
@@ -2839,26 +2893,121 @@ Body:
           <div className="modal-card cc-modal-wide" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header panel-header">
               <div>
-                <h2>Register Fleet</h2>
+                <h2>{registerCreatingOrg ? "Create Organization" : "Register Fleet"}</h2>
                 <p className="modal-subtitle">
-                  Step {registerStep} of 3 ·{" "}
-                  {registerStep === 1
-                    ? "Entity (Pharmacy / Cold Storage)"
-                    : registerStep === 2
-                      ? "Bridge (BLE Scanner Gateway)"
-                      : "Beacon (Temperature Sensor)"}
+                  {registerCreatingOrg
+                    ? "Create an organization and return to Facility / Sensor registration"
+                    : `Step ${registerStep} of 3 · ${
+                        registerStep === 1
+                          ? "Entity (Pharmacy / Cold Storage)"
+                          : registerStep === 2
+                            ? "Bridge (BLE Scanner Gateway)"
+                            : "Beacon (Temperature Sensor)"
+                      }`}
                 </p>
               </div>
               <button
                 className="btn btn-sm btn-ghost"
                 type="button"
-                onClick={() => setRegisterModalOpen(false)}
+                onClick={() => {
+                  setRegisterCreatingOrg(false);
+                  setRegisterModalOpen(false);
+                }}
               >
                 Close
               </button>
             </div>
 
             <div className="modal-body">
+              {registerCreatingOrg ? (
+                <form className="cc-form" onSubmit={handleInlineOrgCreate}>
+                  <label className="field">
+                    <span>Organization Name *</span>
+                    <input
+                      type="text"
+                      required
+                      value={orgForm.name}
+                      onChange={(e) => setOrgForm((p) => ({ ...p, name: e.target.value }))}
+                      placeholder="e.g. Acme Pharma Group"
+                    />
+                  </label>
+                  <div className="field-row">
+                    <label className="field">
+                      <span>Plan Tier</span>
+                      <select
+                        value={orgForm.plan_tier}
+                        onChange={(e) =>
+                          setOrgForm((p) => ({ ...p, plan_tier: e.target.value }))
+                        }
+                      >
+                        {ORG_PLANS.map((pl) => (
+                          <option key={pl.value} value={pl.value}>
+                            {pl.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span>Billing State</span>
+                      <select
+                        value={orgForm.billing_state}
+                        onChange={(e) =>
+                          setOrgForm((p) => ({ ...p, billing_state: e.target.value }))
+                        }
+                      >
+                        {INDIAN_STATES.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <div className="field-row">
+                    <label className="field">
+                      <span>GSTIN (optional)</span>
+                      <input
+                        type="text"
+                        maxLength={15}
+                        value={orgForm.gstin}
+                        onChange={(e) => setOrgForm((p) => ({ ...p, gstin: e.target.value }))}
+                        placeholder="29ABCDE1234F1Z5"
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Contact Email (optional)</span>
+                      <input
+                        type="email"
+                        value={orgForm.contact_email}
+                        onChange={(e) =>
+                          setOrgForm((p) => ({ ...p, contact_email: e.target.value }))
+                        }
+                        placeholder="ops@company.com"
+                      />
+                    </label>
+                  </div>
+                  <div className="cc-flow-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => setRegisterCreatingOrg(false)}
+                    >
+                      ← Back to Register Facility
+                    </button>
+                    <div className="cc-flow-actions-right">
+                      <button
+                        type="submit"
+                        className="btn btn-accent"
+                        disabled={busyAction === "inline-org"}
+                      >
+                        {busyAction === "inline-org"
+                          ? "Creating..."
+                          : "Create Organization & Return →"}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              ) : (
               <div className="cc-flow-shell">
                 <div className="cc-stepper" role="tablist" aria-label="Registration steps">
                   <button
@@ -2921,25 +3070,45 @@ Body:
 
                 {registerStep === 1 && (
                   <form className="cc-form" onSubmit={handleEntitySubmit}>
-                    {!overview.scoped_org_id && overview.orgs.length > 0 && (
-                      <label className="field">
-                        <span>Organization *</span>
+                    <label className="field">
+                      <span>Organization *</span>
+                      <div className="cc-pw-wrap">
                         <select
                           required
-                          value={entityForm.org_id || config.activeOrgId || overview.orgs[0]?.$id || ""}
+                          disabled={Boolean(overview.scoped_org_id)}
+                          value={
+                            overview.scoped_org_id ||
+                            entityForm.org_id ||
+                            config.activeOrgId ||
+                            ""
+                          }
                           onChange={(e) =>
                             setEntityForm((p) => ({ ...p, org_id: e.target.value }))
                           }
                         >
-                          <option value="">Select Organization...</option>
+                          <option value="">
+                            {overview.orgs.length
+                              ? "Select an organization..."
+                              : "No organizations created yet"}
+                          </option>
                           {overview.orgs.map((org) => (
                             <option key={org.$id} value={org.$id}>
                               {org.name}
                             </option>
                           ))}
                         </select>
-                      </label>
-                    )}
+                        {canManageOrgs && !overview.scoped_org_id && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            title="Create a new Organization"
+                            onClick={() => setRegisterCreatingOrg(true)}
+                          >
+                            + New Org
+                          </button>
+                        )}
+                      </div>
+                    </label>
                     <label className="field">
                       <span>Entity Name *</span>
                       <input
@@ -3274,7 +3443,7 @@ config_url: ${config.backendUrl.replace(/\/+$/, "")}/coldchain/bridge/config?dev
                       />
                     </label>
                     <div className="field">
-                      <span>monitorX Range Presets</span>
+                      <span>monitoREX Range Presets</span>
                       <div className="cc-preset-row">
                         {TEMP_PRESETS.map((preset) => (
                           <button
@@ -3373,6 +3542,7 @@ config_url: ${config.backendUrl.replace(/\/+$/, "")}/coldchain/bridge/config?dev
                   </form>
                 )}
               </div>
+              )}
             </div>
           </div>
         </div>
@@ -3389,7 +3559,7 @@ config_url: ${config.backendUrl.replace(/\/+$/, "")}/coldchain/bridge/config?dev
               <div>
                 <h2>{authMode === "login" ? "Sign In" : "Create Account"}</h2>
                 <p className="modal-subtitle">
-                  Access your monitorX organization dashboard
+                  Access your monitoREX organization dashboard
                 </p>
               </div>
               <button

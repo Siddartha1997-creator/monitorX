@@ -10,15 +10,15 @@ export default defineConfig({
       srcDir: "src",
       filename: "sw.js",
       registerType: "autoUpdate",
-      includeAssets: ["icon.svg", "icon-192.png", "icon-512.png"],
+      includeAssets: ["monitorex-logo.png", "icon-192.png", "icon-512.png"],
       devOptions: {
         enabled: true,
         type: "module"
       },
       manifest: {
-        name: "monitorX",
-        short_name: "monitorX",
-        description: "monitorX Bridge & Beacon temperature telemetry PWA",
+        name: "monitoREX",
+        short_name: "monitoREX",
+        description: "monitoREX Bridge & Beacon temperature telemetry PWA",
         start_url: "./",
         scope: "./",
         display: "standalone",
@@ -37,12 +37,6 @@ export default defineConfig({
             sizes: "512x512",
             type: "image/png",
             purpose: "any maskable"
-          },
-          {
-            src: "./icon.svg",
-            sizes: "any",
-            type: "image/svg+xml",
-            purpose: "any"
           }
         ]
       },
