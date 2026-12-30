@@ -1,0 +1,17 @@
+{
+  "name": "coldchain_users",
+  "tableId": "coldchain_users",
+  "displayName": "ColdChain Users",
+  "description": "Registered customer accounts, roles, and organization bindings for India ColdChain",
+  "columns": [
+    { "key": "email", "type": "varchar", "size": 160, "required": true },
+    { "key": "name", "type": "varchar", "size": 120, "required": true },
+    { "key": "phone", "type": "varchar", "size": 24, "required": false },
+    { "key": "password_hash", "type": "varchar", "size": 255, "required": true },
+    { "key": "role", "type": "varchar", "size": 32, "required": true },
+    { "key": "org_id", "type": "varchar", "size": 64, "required": false },
+    { "key": "entity_id", "type": "varchar", "size": 64, "required": false },
+    { "key": "status", "type": "varchar", "size": 24, "required": false },
+    { "key": "created_at", "type": "datetime", "required": false }
+  ]
+}

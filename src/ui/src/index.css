@@ -1,19 +1,67 @@
 :root {
   --bg: #050b0e;
+  --bg-radial: #091d21;
   --surface: #0a151a;
+  --surface-alpha: rgba(10, 21, 26, 0.92);
   --surface-2: #0f2027;
+  --surface-subtle: rgba(255, 255, 255, 0.03);
+  --surface-dim: rgba(0, 0, 0, 0.28);
+  --input-bg: #060e12;
+  --code-bg: #040b0e;
+  --code-text: #b7f5d8;
   --border: rgba(34, 211, 153, 0.18);
+  --border-subtle: rgba(255, 255, 255, 0.1);
   --text: #e6f7f0;
   --muted: #7ea398;
   --accent: #18e08d;
+  --accent-text: #a6ffd7;
   --accent-dim: rgba(24, 224, 141, 0.16);
   --warn: #f59e0b;
+  --warn-text: #fcd34d;
   --danger: #fb7185;
+  --danger-text: #fda4af;
   --radius: 16px;
+}
+
+:root[data-theme="light"] {
+  --bg: #f6f7f4;
+  --bg-radial: #eef3ec;
+  --surface: #ffffff;
+  --surface-alpha: #ffffff;
+  --surface-2: #edf5ef;
+  --surface-subtle: #f7f8f5;
+  --surface-dim: #edf0ea;
+  --input-bg: #f7f8f5;
+  --code-bg: #edf5ef;
+  --code-text: #245b4b;
+  --border: #e5e9e4;
+  --border-subtle: #eaede8;
+  --text: #242d2a;
+  --muted: #78827e;
+  --accent: #245b4b;
+  --accent-text: #245b4b;
+  --accent-dim: #e7f2eb;
+  --warn: #c77d2b;
+  --warn-text: #8b5518;
+  --danger: #c94a58;
+  --danger-text: #992634;
 }
 
 * {
   box-sizing: border-box;
+}
+
+:root.theme-transitioning,
+:root.theme-transitioning *,
+:root.theme-transitioning *::before,
+:root.theme-transitioning *::after {
+  transition:
+    background-color 500ms ease,
+    color 500ms ease,
+    border-color 500ms ease,
+    box-shadow 500ms ease,
+    fill 500ms ease,
+    stroke 500ms ease !important;
 }
 
 html,
@@ -24,11 +72,13 @@ body {
   max-width: 100%;
   overflow-x: clip;
   background-color: var(--bg);
-  background-image: radial-gradient(circle at 50% 60%, #091d21 0%, var(--bg) 68%);
+  background-image: radial-gradient(circle at 50% 45%, var(--bg-radial) 0%, var(--bg) 72%);
   background-repeat: no-repeat;
   color: var(--text);
-  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: "DM Sans", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   min-height: 100dvh;
+  transition: background-color 500ms ease, color 500ms ease;
+  -webkit-font-smoothing: antialiased;
 }
 
 .app-shell {
@@ -49,7 +99,7 @@ body {
   justify-content: space-between;
   gap: 12px;
   padding: 12px 16px;
-  background: rgba(10, 21, 26, 0.9);
+  background: var(--surface-alpha);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   backdrop-filter: blur(10px);
@@ -106,33 +156,33 @@ body {
 }
 
 .pill-detected {
-  background: rgba(24, 224, 141, 0.2);
-  color: #8bffcb;
+  background: var(--accent-dim);
+  color: var(--accent-text);
   border-color: var(--accent);
-  box-shadow: 0 0 16px rgba(24, 224, 141, 0.28);
+  box-shadow: 0 0 16px rgba(24, 224, 141, 0.2);
 }
 
 .pill-clear {
   background: rgba(126, 163, 152, 0.12);
   color: var(--muted);
-  border-color: rgba(126, 163, 152, 0.25);
+  border-color: rgba(126, 163, 152, 0.28);
 }
 
 .pill-stale,
 .pill-demo {
   background: rgba(245, 158, 11, 0.16);
-  color: #fcd34d;
+  color: var(--warn-text);
   border-color: rgba(245, 158, 11, 0.4);
 }
 
 .pill-error {
   background: rgba(251, 113, 133, 0.16);
-  color: #fda4af;
+  color: var(--danger-text);
   border-color: rgba(251, 113, 133, 0.4);
 }
 
 .pill-muted {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-subtle);
   color: var(--muted);
 }
 
@@ -163,16 +213,22 @@ body {
 }
 
 .btn-ghost {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-subtle);
 }
 
 .btn-ghost.active {
   background: var(--accent-dim);
   border-color: var(--accent);
-  color: #a6ffd7;
+  color: var(--accent-text);
 }
 
 .btn-accent {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+
+:root:not([data-theme="light"]) .btn-accent {
   background: linear-gradient(135deg, #10b981, #18e08d);
   color: #03150e;
   border-color: transparent;
@@ -199,7 +255,7 @@ body {
 }
 
 .card {
-  background: rgba(10, 21, 26, 0.92);
+  background: var(--surface-alpha);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 16px;
@@ -329,8 +385,8 @@ body {
 }
 
 .stat {
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
   border-radius: 12px;
   padding: 10px 12px;
   display: flex;
@@ -372,8 +428,8 @@ body {
   gap: 10px;
   padding: 9px 11px;
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
   font-size: 0.82rem;
 }
 
@@ -484,8 +540,8 @@ body {
   gap: 10px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
   color: var(--text);
   font-size: 0.83rem;
   font-weight: 600;
@@ -509,8 +565,8 @@ body {
   gap: 12px;
   padding: 12px;
   border-radius: 12px;
-  background: rgba(0, 0, 0, 0.24);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--surface-dim);
+  border: 1px solid var(--border-subtle);
 }
 
 .advanced-actions {
@@ -522,13 +578,13 @@ body {
 }
 
 .btn-danger {
-  background: rgba(251, 113, 133, 0.12);
-  border-color: rgba(251, 113, 133, 0.35);
-  color: #fda4af;
+  background: rgba(251, 113, 133, 0.14);
+  border-color: rgba(251, 113, 133, 0.4);
+  color: var(--danger-text);
 }
 
 .btn-danger:hover {
-  border-color: rgba(251, 113, 133, 0.7);
+  border-color: rgba(251, 113, 133, 0.75);
 }
 
 .field {
@@ -547,8 +603,8 @@ body {
   width: 100%;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: #060e12;
+  border: 1px solid var(--border-subtle);
+  background: var(--input-bg);
   color: var(--text);
   font-size: 0.9rem;
 }
@@ -602,8 +658,20 @@ body {
     padding: 8px 10px;
   }
 
-  .actions .btn-live {
+  .actions .btn-live,
+  .actions .theme-switch {
     grid-column: span 2;
+  }
+
+  .theme-switch {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .theme-btn {
+    min-height: 34px;
+    text-align: center;
   }
 
   .tab-bar {
@@ -687,7 +755,7 @@ body {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   padding: 6px;
-  background: rgba(10, 21, 26, 0.9);
+  background: var(--surface-alpha);
   border: 1px solid var(--border);
   border-radius: 14px;
 }
@@ -721,7 +789,7 @@ body {
   border-radius: 999px;
   font-size: 0.72rem;
   font-weight: 700;
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--surface-dim);
   color: var(--muted);
 }
 
@@ -744,8 +812,8 @@ body {
   padding: 36px 16px;
   text-align: center;
   border-radius: 12px;
-  border: 1px dashed rgba(24, 224, 141, 0.25);
-  background: rgba(0, 0, 0, 0.22);
+  border: 1px dashed var(--border);
+  background: var(--surface-dim);
 }
 
 .photo-empty p {
@@ -794,15 +862,57 @@ body {
 .photo-thumb {
   appearance: none;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
   overflow: hidden;
-  background: #060e12;
+  background: var(--input-bg);
   color: var(--text);
   cursor: pointer;
   display: flex;
   flex-direction: column;
   text-align: left;
+}
+
+.error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(251, 113, 133, 0.14);
+  border: 1px solid rgba(251, 113, 133, 0.42);
+  color: var(--danger-text);
+  font-size: 0.84rem;
+}
+
+.theme-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-dim);
+  border: 1px solid var(--border-subtle);
+  gap: 2px;
+}
+
+.theme-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 5px 9px;
+  border-radius: 7px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.theme-btn.active {
+  background: var(--accent-dim);
+  color: var(--accent-text);
 }
 
 .photo-thumb.active {

@@ -1,0 +1,23 @@
+{
+  "name": "temperature_beacons",
+  "tableId": "temperature_beacons",
+  "displayName": "Holyiot 22049 Beacons",
+  "description": "Holyiot 22049 BLE temperature/humidity beacons bound to an ESP32 master gateway",
+  "columns": [
+    { "key": "org_id", "type": "varchar", "size": 64, "required": false },
+    { "key": "entity_id", "type": "varchar", "size": 64, "required": true },
+    { "key": "master_id", "type": "varchar", "size": 64, "required": true },
+    { "key": "name", "type": "varchar", "size": 120, "required": true },
+    { "key": "mac_address", "type": "varchar", "size": 32, "required": true },
+    { "key": "model", "type": "varchar", "size": 48, "required": false },
+    { "key": "zone_name", "type": "varchar", "size": 80, "required": false },
+    { "key": "min_temp_c", "type": "float", "required": false },
+    { "key": "max_temp_c", "type": "float", "required": false },
+    { "key": "last_temp_c", "type": "float", "required": false },
+    { "key": "last_humidity", "type": "float", "required": false },
+    { "key": "last_rssi", "type": "integer", "min": -127, "max": 20, "required": false },
+    { "key": "last_seen_at", "type": "datetime", "required": false },
+    { "key": "alert_state", "type": "varchar", "size": 24, "required": false },
+    { "key": "created_at", "type": "datetime", "required": false }
+  ]
+}

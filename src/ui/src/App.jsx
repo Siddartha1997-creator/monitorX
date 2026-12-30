@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import RadarCanvas from "./components/RadarCanvas";
 import SettingsModal from "./components/SettingsModal";
+import { setUiModeFlag } from "./config/featureFlags";
+import { THEME_OPTIONS } from "./config/theme";
 import {
   buildTrailFromRows,
   clearConfig,
@@ -8,7 +10,6 @@ import {
   connectHiveMqStream,
   extractTargetFromRow,
   extractTargetsFromRow,
-  fetchRadarRows,
   formatAge,
   generateDemoRow,
   loadConfig,
@@ -16,10 +17,7 @@ import {
   playSonarPing,
   saveConfig,
   savePhotos,
-  sendPresenceNotification,
-  subscribeAppwriteRealtime,
-  subscribeWebPush,
-  unsubscribeWebPush
+  sendPresenceNotification
 } from "./utils/radarData";
 
 const ALERTS_STORAGE_KEY = "monitorx_alerts_enabled";
@@ -33,7 +31,13 @@ function readInitialTab() {
   }
 }
 
-export default function App({ needRefresh, onUpdateSW }) {
+export default function App({
+  needRefresh,
+  onUpdateSW,
+  onSwitchUi,
+  themePref = "system",
+  onThemeChange
+}) {
   const [config, setConfig] = useState(loadConfig);
   const [activeTab, setActiveTab] = useState(readInitialTab);
   const [photos, setPhotos] = useState(loadSavedPhotos);
@@ -91,18 +95,8 @@ export default function App({ needRefresh, onUpdateSW }) {
       setRows((prev) => [generateDemoRow(), ...prev].slice(0, 12));
       return;
     }
-    if (config.mode === "mqtt") {
-      mqttCtrlRef.current?.syncHistory();
-      return;
-    }
-    try {
-      const nextRows = await fetchRadarRows(config);
-      setLastError("");
-      setRows(nextRows);
-    } catch (err) {
-      setLastError(err.message || "Failed to reach database");
-    }
-  }, [config, demoMode]);
+    mqttCtrlRef.current?.syncHistory();
+  }, [demoMode]);
 
   useEffect(() => {
     if (demoMode) {
@@ -112,147 +106,86 @@ export default function App({ needRefresh, onUpdateSW }) {
       return () => clearInterval(timer);
     }
 
-    if (config.mode === "mqtt") {
-      setLastError("");
-      setStreamReady(false);
-      const ctrl = connectHiveMqStream(config, {
-        onStatus: (connected) => {
-          setStreamReady(connected);
-          if (connected) setLastError("");
-        },
-        onTelemetry: (row) => {
-          setLastError("");
-          setRows((prev) => [row, ...prev].slice(0, 40));
-        },
-        onHistory: (historyRows) => {
-          if (historyRows.length) {
-            setRows((prev) => {
-              const seen = new Set(prev.map((r) => r.$id));
-              const merged = [...prev, ...historyRows.filter((h) => !seen.has(h.$id))];
-              return merged.slice(0, 60);
-            });
-          }
-        },
-        onEvent: (evt) => {
-          if (evt?.event === "cleared") {
-            prevMqttCountRef.current = 0;
-            return;
-          }
-          if (evt?.event !== "entered" && evt?.event !== "count_changed") return;
-
-          const count = Number(evt.target_count || 1);
-          const isNewArrival = evt.event === "entered" || count > prevMqttCountRef.current;
-          prevMqttCountRef.current = count;
-          if (!isNewArrival) return;
-
-          if (soundEnabledRef.current) {
-            playSonarPing(audioCtxRef);
-          }
-          if (alertsEnabledRef.current) {
-            const distM = ((Number(evt.distance_mm) || 0) / 1000).toFixed(2);
-            const title =
-              evt.event === "entered" && count > 1
-                ? `${count} people in proximity`
-                : "New person in proximity";
-            const body =
-              count > 1
-                ? `${count} people in range · Closest at ${distM} m`
-                : `${distM} m away · X: ${evt.x_mm ?? 0} mm, Y: ${evt.y_mm ?? 0} mm`;
-            setAlertBanner({ title, body });
-            sendPresenceNotification(title, body);
-          }
-        },
-        onPhoto: (photo) => {
-          setPhotos((prev) => {
-            if (prev.some((p) => p.id === photo.id)) {
-              return prev;
-            }
-            const next = [photo, ...prev].slice(0, 8);
-            savePhotos(next);
-            if (activeTabRef.current !== "photos") {
-              setUnreadPhotos((n) => n + 1);
-            }
-            return next;
-          });
-          setSelectedPhotoId(photo.id);
-        },
-        onLiveFrame: (frame) => {
-          const nowMs = Date.now();
-          const recent = liveFrameTimestampsRef.current.filter((t) => nowMs - t <= 2000);
-          recent.push(nowMs);
-          liveFrameTimestampsRef.current = recent;
-          setLiveFps(recent.length > 1 ? Number((recent.length / 2).toFixed(1)) : 1);
-          setLiveFrame(frame);
-        },
-        onError: (err) => {
-          setLastError(err?.message || "HiveMQ connection failed");
-        }
-      });
-      mqttCtrlRef.current = ctrl;
-      return () => {
-        ctrl.disconnect();
-        mqttCtrlRef.current = null;
-        setStreamReady(false);
-      };
-    }
-
-    refreshLive();
-
-    if (config.mode === "appwrite") {
-      let unsubscribe = () => {};
-      let cancelled = false;
-
-      subscribeAppwriteRealtime(
-        config,
-        (payload) => {
-          if (cancelled) return;
-          setLastError("");
-          setStreamReady(true);
-          setRows((prev) => {
-            const id = payload.$id;
-            const filtered = id ? prev.filter((r) => r.$id !== id) : prev;
-            return [payload, ...filtered].slice(0, 20);
-          });
-        },
-        (err) => {
-          if (!cancelled) {
-            setStreamReady(false);
-            setLastError(err?.message || "Realtime connection failed");
-          }
-        }
-      ).then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unsubscribe = fn;
-          setStreamReady(true);
-        }
-      });
-
-      return () => {
-        cancelled = true;
-        setStreamReady(false);
-        unsubscribe();
-      };
-    }
-
+    setLastError("");
     setStreamReady(false);
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") {
-        refreshLive();
-      }
-    }, config.pollMs);
+    const ctrl = connectHiveMqStream(config, {
+      onStatus: (connected) => {
+        setStreamReady(connected);
+        if (connected) setLastError("");
+      },
+      onTelemetry: (row) => {
+        setLastError("");
+        setRows((prev) => [row, ...prev].slice(0, 40));
+      },
+      onHistory: (historyRows) => {
+        if (historyRows.length) {
+          setRows((prev) => {
+            const seen = new Set(prev.map((r) => r.$id));
+            const merged = [...prev, ...historyRows.filter((h) => !seen.has(h.$id))];
+            return merged.slice(0, 60);
+          });
+        }
+      },
+      onEvent: (evt) => {
+        if (evt?.event === "cleared") {
+          prevMqttCountRef.current = 0;
+          return;
+        }
+        if (evt?.event !== "entered" && evt?.event !== "count_changed") return;
 
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") {
-        refreshLive();
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibility);
+        const count = Number(evt.target_count || 1);
+        const isNewArrival = evt.event === "entered" || count > prevMqttCountRef.current;
+        prevMqttCountRef.current = count;
+        if (!isNewArrival) return;
 
+        if (soundEnabledRef.current) {
+          playSonarPing(audioCtxRef);
+        }
+        if (alertsEnabledRef.current) {
+          const distM = ((Number(evt.distance_mm) || 0) / 1000).toFixed(2);
+          const title =
+            evt.event === "entered" && count > 1
+              ? `${count} people in proximity`
+              : "New person in proximity";
+          const body =
+            count > 1
+              ? `${count} people in range · Closest at ${distM} m`
+              : `${distM} m away · X: ${evt.x_mm ?? 0} mm, Y: ${evt.y_mm ?? 0} mm`;
+          setAlertBanner({ title, body });
+          sendPresenceNotification(title, body);
+        }
+      },
+      onPhoto: (photo) => {
+        setPhotos((prev) => {
+          if (prev.some((p) => p.id === photo.id)) {
+            return prev;
+          }
+          const next = [photo, ...prev].slice(0, 8);
+          savePhotos(next);
+          if (activeTabRef.current !== "photos") {
+            setUnreadPhotos((n) => n + 1);
+          }
+          return next;
+        });
+        setSelectedPhotoId(photo.id);
+      },
+      onLiveFrame: (frame) => {
+        const nowMs = Date.now();
+        const recent = liveFrameTimestampsRef.current.filter((t) => nowMs - t <= 2000);
+        recent.push(nowMs);
+        liveFrameTimestampsRef.current = recent;
+        setLiveFps(recent.length > 1 ? Number((recent.length / 2).toFixed(1)) : 1);
+        setLiveFrame(frame);
+      },
+      onError: (err) => {
+        setLastError(err?.message || "HiveMQ connection failed");
+      }
+    });
+    mqttCtrlRef.current = ctrl;
     return () => {
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
+      ctrl.disconnect();
+      mqttCtrlRef.current = null;
+      setStreamReady(false);
     };
   }, [refreshLive, demoMode, config]);
 
@@ -271,7 +204,7 @@ export default function App({ needRefresh, onUpdateSW }) {
   }, []);
 
   useEffect(() => {
-    if (demoMode || config.mode !== "mqtt" || !streamReady) {
+    if (demoMode || !streamReady) {
       return undefined;
     }
     const enableLive = activeTab === "live" && !livePaused;
@@ -285,7 +218,7 @@ export default function App({ needRefresh, onUpdateSW }) {
         mqttCtrlRef.current?.setCamLive?.(false);
       }
     };
-  }, [activeTab, livePaused, demoMode, config.mode, streamReady]);
+  }, [activeTab, livePaused, demoMode, streamReady]);
 
   useEffect(() => {
     const onWindowTab = (event) => {
@@ -312,18 +245,6 @@ export default function App({ needRefresh, onUpdateSW }) {
     return () => clearTimeout(t);
   }, [alertBanner]);
 
-  useEffect(() => {
-    if (
-      alertsEnabled &&
-      config.functionUrl?.trim() &&
-      typeof window !== "undefined" &&
-      "Notification" in window &&
-      Notification.permission === "granted"
-    ) {
-      subscribeWebPush(config);
-    }
-  }, [alertsEnabled, config]);
-
   const latest = useMemo(() => (rows.length ? extractTargetFromRow(rows[0]) : null), [rows]);
   const lastRowTimeMs = useMemo(() => {
     if (!latest) return null;
@@ -338,48 +259,6 @@ export default function App({ needRefresh, onUpdateSW }) {
   }, [rows, isFresh]);
   const trailPoints = useMemo(() => buildTrailFromRows(rows), [rows]);
 
-  useEffect(() => {
-    if (config.mode === "mqtt" && !demoMode) {
-      return;
-    }
-    const detectedNow = Boolean(activeTargets.length && isFresh);
-    const liveCount = detectedNow ? Math.max(activeTargets.length, latest?.targetCount || 0) : 0;
-    const topRowId = rows[0]?.$id ? String(rows[0].$id) : "";
-    const isLiveEvent = Boolean(topRowId) && !topRowId.startsWith("hist-");
-
-    if (detectedNow && !wasDetectedRef.current && soundEnabled) {
-      playSonarPing(audioCtxRef);
-    }
-
-    if (
-      alertsEnabled &&
-      isLiveEvent &&
-      detectedNow &&
-      (prevCountRef.current === 0 || liveCount > prevCountRef.current)
-    ) {
-      const nowMs = Date.now();
-      if (nowMs - lastNotifyAtRef.current >= 8000) {
-        lastNotifyAtRef.current = nowMs;
-        const title =
-          prevCountRef.current === 0 && liveCount > 1
-            ? `${liveCount} people in proximity`
-            : "New person in proximity";
-        const distM = latest?.valid ? (latest.distanceMm / 1000).toFixed(2) : null;
-        const body =
-          liveCount > 1 && distM
-            ? `${liveCount} people in range · Closest at ${distM} m`
-            : latest?.valid
-              ? `${distM} m away · X: ${latest.x} mm, Y: ${latest.y} mm`
-              : `${latest?.deviceId || "Radar"} detected movement`;
-        setAlertBanner({ title, body });
-        sendPresenceNotification(title, body);
-      }
-    }
-
-    wasDetectedRef.current = detectedNow;
-    prevCountRef.current = liveCount;
-  }, [activeTargets, isFresh, latest, rows, soundEnabled, alertsEnabled, config.mode, demoMode]);
-
   const handleToggleAlerts = async () => {
     if (alertsEnabled) {
       try {
@@ -387,7 +266,6 @@ export default function App({ needRefresh, onUpdateSW }) {
       } catch {}
       setAlertsEnabled(false);
       setAlertBanner(null);
-      await unsubscribeWebPush(config);
       return;
     }
 
@@ -399,7 +277,7 @@ export default function App({ needRefresh, onUpdateSW }) {
     if (typeof window === "undefined" || !("Notification" in window)) {
       setAlertBanner({
         title: "In-app alerts enabled",
-        body: "On iPhone, Share -> Add to Home Screen for iOS Push Notifications."
+        body: "Live presence alerts will appear inside this view."
       });
       return;
     }
@@ -409,23 +287,10 @@ export default function App({ needRefresh, onUpdateSW }) {
       perm = await Notification.requestPermission();
     }
     if (perm === "granted") {
-      const pushRes = await subscribeWebPush(config, { forceResubscribe: true });
-      if (pushRes.ok) {
-        setAlertBanner({
-          title: "Background Push Enabled",
-          body: "Lock-screen alerts will fire even when this PWA is closed."
-        });
-      } else if (pushRes.reason === "no_backend_url") {
-        setAlertBanner({
-          title: "Open-app alerts enabled",
-          body: "Add Push Backend URL in Settings > Advanced for closed-app alerts."
-        });
-      } else {
-        setAlertBanner({
-          title: "Open-app alerts enabled",
-          body: `Background push note: ${pushRes.reason}`
-        });
-      }
+      setAlertBanner({
+        title: "Open-app alerts enabled",
+        body: "Notifications will fire when MQTT events arrive while the app is open."
+      });
       sendPresenceNotification("MonitorX Alerts Enabled", "Watching radar for new arrivals.");
     } else {
       setAlertBanner({
@@ -450,15 +315,9 @@ export default function App({ needRefresh, onUpdateSW }) {
   } else if (lastError) {
     connLabel = "ERROR";
     connClass = "pill pill-error";
-  } else if (config.mode === "mqtt") {
+  } else {
     connLabel = streamReady ? (isFresh ? "MQTT LIVE" : "MQTT READY") : "MQTT CONNECTING";
     connClass = streamReady ? (isFresh ? "pill pill-live" : "pill pill-stale") : "pill pill-muted";
-  } else if (config.mode === "appwrite" && streamReady) {
-    connLabel = isFresh ? "REALTIME" : "REALTIME (IDLE)";
-    connClass = isFresh ? "pill pill-live" : "pill pill-stale";
-  } else if (latest) {
-    connLabel = isFresh ? "LIVE" : "STALE";
-    connClass = isFresh ? "pill pill-live" : "pill pill-stale";
   }
 
   let presenceLabel = "CLEAR";
@@ -492,6 +351,18 @@ export default function App({ needRefresh, onUpdateSW }) {
         </div>
 
         <div className="actions">
+          <div className="theme-switch" role="group" aria-label="Theme">
+            {THEME_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className={`theme-btn ${themePref === opt.value ? "active" : ""}`}
+                onClick={() => onThemeChange?.(opt.value)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             className={`btn btn-ghost ${demoMode ? "active" : ""}`}
@@ -537,6 +408,16 @@ export default function App({ needRefresh, onUpdateSW }) {
             }}
           >
             {activeTab === "live" && !livePaused ? "Live: On" : "Live Cam"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => {
+              setUiModeFlag("coldchain");
+              onSwitchUi?.("coldchain");
+            }}
+          >
+            monitorX UI
           </button>
           <button type="button" className="btn btn-ghost" onClick={() => setSettingsOpen(true)}>
             Settings
@@ -630,7 +511,7 @@ export default function App({ needRefresh, onUpdateSW }) {
                 </span>
               </div>
               <div className="photo-actions">
-                {config.mode === "mqtt" && !demoMode && (
+                {!demoMode && (
                   <button
                     type="button"
                     className={`btn btn-sm ${livePaused ? "btn-accent" : "btn-ghost"}`}
@@ -661,12 +542,10 @@ export default function App({ needRefresh, onUpdateSW }) {
               </div>
             </div>
 
-            {config.mode !== "mqtt" || demoMode ? (
+            {demoMode ? (
               <div className="photo-empty">
-                <p>Live camera requires HiveMQ On-Demand MQTT mode.</p>
-                <span className="muted">
-                  Switch out of Demo mode and select MQTT mode in Settings to stream.
-                </span>
+                <p>Live camera requires HiveMQ MQTT mode.</p>
+                <span className="muted">Switch out of Demo mode to stream.</span>
               </div>
             ) : livePaused ? (
               <div className="photo-empty">
@@ -718,7 +597,7 @@ export default function App({ needRefresh, onUpdateSW }) {
                 </span>
               </div>
               <div className="photo-actions">
-                {config.mode === "mqtt" && (
+                {!demoMode && (
                   <>
                     <button
                       type="button"
@@ -946,7 +825,7 @@ export default function App({ needRefresh, onUpdateSW }) {
             <div className="panel-header">
               <h2>Recent Detections</h2>
               <button type="button" className="btn btn-sm btn-ghost" onClick={refreshLive}>
-                {config.mode === "mqtt" ? "Sync 24h" : "Refresh"}
+                Sync 24h
               </button>
             </div>
             <ul className="event-list">

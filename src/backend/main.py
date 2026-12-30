@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import traceback
 import urllib.error
 import urllib.parse
@@ -15,8 +16,8 @@ import urllib.request
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, x-device-secret, x-read-secret",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, x-auth-token, x-device-secret, x-read-secret, x-org-key",
 }
 
 
@@ -26,6 +27,10 @@ def _json_res(context, payload: dict, status: int = 200):
 
 
 BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from coldchain import handle_coldchain_request
 SCHEMAS_DIR = BASE_DIR / "schemas"
 SAMPLES_DIR = BASE_DIR / "samples"
 ISO_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")
@@ -746,6 +751,24 @@ def main(context):
                 {"error": "Missing Appwrite API key: enable scopes or set APPWRITE_API_KEY"},
                 500,
             )
+
+        coldchain_res = handle_coldchain_request(
+            context=context,
+            method=method,
+            path=path,
+            req_headers=req_headers,
+            parse_json_body=_parse_json_body,
+            json_res=_json_res,
+            appwrite_req=_appwrite_request,
+            provision_cols=_provision_columns,
+            schemas_dir=SCHEMAS_DIR,
+            endpoint=endpoint,
+            project_id=project_id,
+            database_id=database_id,
+            api_key=api_key,
+        )
+        if coldchain_res is not None:
+            return coldchain_res
 
         if method == "GET":
             if path == "/push/vapid-public-key":

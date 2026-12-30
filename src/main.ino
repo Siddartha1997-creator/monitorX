@@ -1,5 +1,4 @@
 #include <Arduino.h>
-#include <HTTPClient.h>
 #include <LittleFS.h>
 #include <PubSubClient.h>
 #include <WiFi.h>
@@ -54,7 +53,6 @@ constexpr unsigned long SUMMARY_INTERVAL_MS = 60000;
 constexpr float ANGLE_CHANGE_THRESHOLD_DEG = 15.0f;
 constexpr int COUNT_DEBOUNCE_READS = 2;
 constexpr unsigned long EVENT_NOTIFY_COOLDOWN_MS = 8000;
-constexpr unsigned long PUSH_NOTIFY_COOLDOWN_MS = 15000;
 constexpr uint16_t NOTIFY_MAX_DIST_MM = 2000; // Notify only when a person is < 2 meters away
 constexpr uint16_t LOCAL_TRACK_PORT = 4210;
 constexpr unsigned long LOCAL_TRACK_MS = 250;
@@ -114,7 +112,6 @@ unsigned long lastSummaryLog = 0;
 unsigned long lastNoTargetPrint = 0;
 unsigned long lastTargetPrint = 0;
 unsigned long lastEventNotifyMs = 0;
-unsigned long lastWebPushMs = 0;
 bool hasNotifiedClose = false;
 int lastCloseCount = 0;
 unsigned long noCloseSinceMs = 0;
@@ -418,71 +415,6 @@ void publishPresenceEvent(const char *eventType, int targetCount, const TargetSa
         mqttClient.publish(TOPIC_EVENT, payload);
         Serial.printf("[Event] %s (count=%d, dist=%u mm)\n", eventType, targetCount, dist);
     }
-}
-
-void triggerWebPush(const char *eventType, int targetCount, const TargetSample *primary) {
-    if (WiFi.status() != WL_CONNECTED || INGEST_URL[0] == '\0' || DEVICE_SECRET[0] == '\0') {
-        Serial.println("[Push] skipped: WiFi disconnected or INGEST_URL/DEVICE_SECRET missing");
-        return;
-    }
-    String base = String(INGEST_URL);
-    base.trim();
-    while (base.endsWith("/")) {
-        base.remove(base.length() - 1);
-    }
-    if (base.endsWith("/rows")) {
-        base.remove(base.length() - 5);
-    } else if (base.endsWith("/ingest")) {
-        base.remove(base.length() - 7);
-    }
-    String pushUrl = base + "/push/send";
-
-    int x = primary ? primary->xMm : 0;
-    int y = primary ? primary->yMm : 0;
-    uint16_t dist = primary ? primary->distMm : 0;
-    char body[224];
-    int len = snprintf(
-        body,
-        sizeof(body),
-        "{\"device_id\":\"%s\",\"event\":\"%s\",\"target_count\":%d,\"x_mm\":%d,\"y_mm\":%d,\"distance_mm\":%u}",
-        DEVICE_ID,
-        eventType,
-        targetCount,
-        x,
-        y,
-        dist
-    );
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(body)) {
-        return;
-    }
-
-    // Classic ESP32 cannot reliably hold two concurrent mbedTLS sessions (~50 KB each)
-    if (ESP.getFreeHeap() < 75000 && mqttClient.connected()) {
-        mqttClient.loop();
-        mqttClient.disconnect();
-        tlsClient.stop();
-        lastMqttAttempt = 0;
-        delay(20);
-    }
-
-    WiFiClientSecure pushTls;
-    pushTls.setInsecure();
-    HTTPClient http;
-    http.setReuse(false);
-    http.setTimeout(10000);
-    if (!http.begin(pushTls, pushUrl)) {
-        Serial.printf("[Push] http.begin failed (heap=%u)\n", ESP.getFreeHeap());
-        pushTls.stop();
-        return;
-    }
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("x-device-secret", DEVICE_SECRET);
-    int code = http.POST(reinterpret_cast<uint8_t *>(body), static_cast<size_t>(len));
-    String resp = (code > 0) ? http.getString() : http.errorToString(code);
-    Serial.printf("[Push] %s -> HTTP %d (%s) [heap=%u]\n",
-                  eventType, code, resp.c_str(), ESP.getFreeHeap());
-    http.end();
-    pushTls.stop();
 }
 
 void broadcastLocalTrack(const char *eventType, int targetCount, const TargetSample *primary) {
@@ -793,13 +725,6 @@ void loop() {
                     if (lastEventNotifyMs == 0 || (now - lastEventNotifyMs >= EVENT_NOTIFY_COOLDOWN_MS)) {
                         lastEventNotifyMs = now;
                         publishPresenceEvent(evtName, closeCount, closestClose);
-                    }
-                    if (lastWebPushMs == 0 || (now - lastWebPushMs >= PUSH_NOTIFY_COOLDOWN_MS)) {
-                        lastWebPushMs = now;
-                        triggerWebPush(evtName, closeCount, closestClose);
-                    } else {
-                        Serial.printf("[Push] skipped: cooldown (%lu ms left)\n",
-                                      PUSH_NOTIFY_COOLDOWN_MS - (now - lastWebPushMs));
                     }
                 }
 

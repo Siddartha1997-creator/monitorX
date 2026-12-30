@@ -1,0 +1,18 @@
+{
+  "name": "organizations",
+  "tableId": "organizations",
+  "displayName": "Organizations (Tenants)",
+  "description": "Customer organizations (pharmacy chains, cold-storage operators, state depots) in India",
+  "columns": [
+    { "key": "name", "type": "varchar", "size": 160, "required": true },
+    { "key": "slug", "type": "varchar", "size": 64, "required": true },
+    { "key": "plan_tier", "type": "varchar", "size": 32, "required": false },
+    { "key": "billing_state", "type": "varchar", "size": 80, "required": false },
+    { "key": "gstin", "type": "varchar", "size": 24, "required": false },
+    { "key": "api_key", "type": "varchar", "size": 96, "required": false },
+    { "key": "contact_email", "type": "varchar", "size": 160, "required": false },
+    { "key": "contact_phone", "type": "varchar", "size": 24, "required": false },
+    { "key": "status", "type": "varchar", "size": 24, "required": false },
+    { "key": "created_at", "type": "datetime", "required": false }
+  ]
+}

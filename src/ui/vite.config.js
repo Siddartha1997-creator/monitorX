@@ -16,9 +16,9 @@ export default defineConfig({
         type: "module"
       },
       manifest: {
-        name: "MonitorX Radar",
-        short_name: "MonitorX",
-        description: "Live HLK-LD2450 mmWave people-tracking radar PWA",
+        name: "monitorX",
+        short_name: "monitorX",
+        description: "monitorX Bridge & Beacon temperature telemetry PWA",
         start_url: "./",
         scope: "./",
         display: "standalone",

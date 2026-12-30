@@ -1,0 +1,19 @@
+{
+  "name": "master_devices",
+  "tableId": "master_devices",
+  "displayName": "ESP32 Master Gateways",
+  "description": "ESP32 BLE-to-Cloud master gateways linked to a registered entity",
+  "columns": [
+    { "key": "org_id", "type": "varchar", "size": 64, "required": false },
+    { "key": "entity_id", "type": "varchar", "size": 64, "required": true },
+    { "key": "name", "type": "varchar", "size": 120, "required": true },
+    { "key": "device_uid", "type": "varchar", "size": 64, "required": true },
+    { "key": "hardware_type", "type": "varchar", "size": 48, "required": false },
+    { "key": "firmware_version", "type": "varchar", "size": 32, "required": false },
+    { "key": "device_secret", "type": "varchar", "size": 128, "required": false },
+    { "key": "scan_interval_sec", "type": "integer", "min": 5, "max": 3600, "required": false },
+    { "key": "last_seen_at", "type": "datetime", "required": false },
+    { "key": "status", "type": "varchar", "size": 24, "required": false },
+    { "key": "created_at", "type": "datetime", "required": false }
+  ]
+}

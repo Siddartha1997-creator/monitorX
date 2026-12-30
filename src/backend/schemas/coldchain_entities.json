@@ -1,0 +1,20 @@
+{
+  "name": "entities",
+  "tableId": "entities",
+  "displayName": "Cold-Chain Entities",
+  "description": "Registered Indian pharmacies, cold storages, vaccine depots, blood banks, and chillers",
+  "columns": [
+    { "key": "org_id", "type": "varchar", "size": 64, "required": false },
+    { "key": "name", "type": "varchar", "size": 160, "required": true },
+    { "key": "entity_type", "type": "varchar", "size": 48, "required": true },
+    { "key": "city", "type": "varchar", "size": 80, "required": false },
+    { "key": "state", "type": "varchar", "size": 80, "required": false },
+    { "key": "pincode", "type": "varchar", "size": 12, "required": false },
+    { "key": "address", "type": "varchar", "size": 255, "required": false },
+    { "key": "contact_name", "type": "varchar", "size": 120, "required": false },
+    { "key": "contact_phone", "type": "varchar", "size": 24, "required": false },
+    { "key": "license_number", "type": "varchar", "size": 80, "required": false },
+    { "key": "status", "type": "varchar", "size": 24, "required": false },
+    { "key": "created_at", "type": "datetime", "required": false }
+  ]
+}

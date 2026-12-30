@@ -1,4 +1,3 @@
-import { Channel, Client, Query, Realtime, TablesDB } from "appwrite";
 import mqtt from "mqtt";
 
 export const DEFAULTS = {
@@ -7,14 +6,6 @@ export const DEFAULTS = {
   mqttUser: "",
   mqttPass: "",
   mqttDeviceId: "radar_1",
-  functionUrl: "https://monitorx.sgp.appwrite.run/rows",
-  readSecret: "",
-  appwriteEndpoint: "https://sgp.cloud.appwrite.io/v1",
-  projectId: "6b14ff3e0017609d4a02",
-  databaseId: "6b1501790037f8095c02",
-  tableId: "6b1501dd001a9ac98983",
-  deviceId: "",
-  pollMs: 5000,
   staleSec: 75
 };
 
@@ -224,85 +215,6 @@ export function generateDemoRow() {
     wifi_rssi: -49,
     frames: JSON.stringify(demoFrames)
   };
-}
-
-function buildAppwriteClient(cfg) {
-  if (!cfg.appwriteEndpoint?.trim() || !cfg.projectId?.trim()) {
-    throw new Error("Configure Appwrite endpoint & project ID in Settings > Advanced");
-  }
-  return new Client()
-    .setEndpoint(cfg.appwriteEndpoint.trim().replace(/\/+$/, ""))
-    .setProject(cfg.projectId.trim());
-}
-
-export async function fetchRadarRows(cfg) {
-  if (cfg.mode === "appwrite") {
-    if (!cfg.databaseId?.trim() || !cfg.tableId?.trim()) {
-      throw new Error("Configure Appwrite database & table ID in Settings > Advanced");
-    }
-    const client = buildAppwriteClient(cfg);
-    const tablesDB = new TablesDB(client);
-    const queries = [Query.orderDesc("$updatedAt"), Query.limit(20)];
-    if (cfg.deviceId.trim()) {
-      queries.push(Query.equal("device_id", cfg.deviceId.trim()));
-    }
-    const res = await tablesDB.listRows({
-      databaseId: cfg.databaseId.trim(),
-      tableId: cfg.tableId.trim(),
-      queries
-    });
-    return Array.isArray(res.rows) ? res.rows : [];
-  }
-
-  if (!cfg.functionUrl?.trim()) {
-    throw new Error("Configure Function URL in Settings > Advanced");
-  }
-  const parsed = new URL(cfg.functionUrl.trim());
-  parsed.searchParams.set("limit", "20");
-  if (cfg.deviceId.trim()) {
-    parsed.searchParams.set("device_id", cfg.deviceId.trim());
-  }
-  const headers = {};
-  if (cfg.readSecret.trim()) {
-    headers["x-read-secret"] = cfg.readSecret.trim();
-  }
-
-  const res = await fetch(parsed.toString(), { headers, cache: "no-store" });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || data.message || `HTTP ${res.status}`);
-  }
-  return Array.isArray(data.rows) ? data.rows : [];
-}
-
-export async function subscribeAppwriteRealtime(cfg, onRowEvent, onError) {
-  let client;
-  try {
-    if (!cfg.databaseId?.trim() || !cfg.tableId?.trim()) {
-      throw new Error("Configure Appwrite database & table ID in Settings > Advanced");
-    }
-    client = buildAppwriteClient(cfg);
-  } catch (err) {
-    onError?.(err);
-    return async () => {};
-  }
-  const realtime = new Realtime(client);
-  const channel = Channel.tablesdb(cfg.databaseId.trim()).table(cfg.tableId.trim()).row();
-
-  try {
-    const subscription = await realtime.subscribe(channel, (event) => {
-      const payload = event?.payload;
-      if (!payload || typeof payload !== "object") return;
-      if (cfg.deviceId.trim() && payload.device_id !== cfg.deviceId.trim()) return;
-      onRowEvent(payload);
-    });
-    return async () => {
-      await subscription.unsubscribe().catch(() => {});
-    };
-  } catch (err) {
-    onError?.(err);
-    return async () => {};
-  }
 }
 
 export function normalizeHistoryEntries(entries, deviceId) {
@@ -525,117 +437,6 @@ export function formatAge(ms) {
   const min = Math.floor(sec / 60);
   if (min < 60) return `${min}m ${sec % 60}s ago`;
   return `${Math.floor(min / 60)}h ${min % 60}m ago`;
-}
-
-export function resolvePushBaseUrl(cfg) {
-  const raw = (cfg?.functionUrl || "").trim();
-  if (!raw) return "";
-  try {
-    const u = new URL(raw);
-    const cleanedPath = u.pathname.replace(/\/(rows|telemetry|ingest)\/?$/i, "").replace(/\/+$/, "");
-    return `${u.origin}${cleanedPath}`;
-  } catch {
-    return "";
-  }
-}
-
-function urlBase64ToUint8Array(base64String) {
-  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
-  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
-  const rawData = atob(base64);
-  const outputArray = new Uint8Array(rawData.length);
-  for (let i = 0; i < rawData.length; i++) {
-    outputArray[i] = rawData.charCodeAt(i);
-  }
-  return outputArray;
-}
-
-function keysEqual(a, b) {
-  if (!a || !b || a.byteLength !== b.byteLength) return false;
-  const va = new Uint8Array(a);
-  const vb = new Uint8Array(b);
-  for (let i = 0; i < va.length; i++) {
-    if (va[i] !== vb[i]) return false;
-  }
-  return true;
-}
-
-export async function subscribeWebPush(cfg, { forceResubscribe = false } = {}) {
-  if (
-    typeof window === "undefined" ||
-    !("serviceWorker" in navigator) ||
-    !("PushManager" in window)
-  ) {
-    return { supported: false, ok: false, reason: "PushManager unsupported" };
-  }
-  const base = resolvePushBaseUrl(cfg);
-  if (!base) {
-    return { supported: true, ok: false, reason: "no_backend_url" };
-  }
-
-  try {
-    const keyRes = await fetch(`${base}/push/vapid-public-key`, { cache: "no-store" });
-    const keyData = await keyRes.json().catch(() => ({}));
-    if (!keyRes.ok || !keyData.publicKey) {
-      return {
-        supported: true,
-        ok: false,
-        reason: keyData.error || `HTTP ${keyRes.status}`
-      };
-    }
-
-    const appServerKey = urlBase64ToUint8Array(keyData.publicKey);
-    const reg = await navigator.serviceWorker.ready;
-    let sub = await reg.pushManager.getSubscription();
-    if (sub && (forceResubscribe || !keysEqual(sub.options?.applicationServerKey, appServerKey.buffer))) {
-      await sub.unsubscribe().catch(() => {});
-      sub = null;
-    }
-    if (!sub) {
-      sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: appServerKey
-      });
-    }
-
-    const deviceId = (cfg.mqttDeviceId || cfg.deviceId || "radar_1").trim();
-    const saveRes = await fetch(`${base}/push/subscribe`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ device_id: deviceId, subscription: sub.toJSON() })
-    });
-    const saveData = await saveRes.json().catch(() => ({}));
-    if (!saveRes.ok) {
-      return {
-        supported: true,
-        ok: false,
-        reason: saveData.error || `HTTP ${saveRes.status}`
-      };
-    }
-    return { supported: true, ok: true };
-  } catch (err) {
-    return { supported: true, ok: false, reason: err?.message || "Push subscribe failed" };
-  }
-}
-
-export async function unsubscribeWebPush(cfg) {
-  if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
-  try {
-    const reg = await navigator.serviceWorker.getRegistration();
-    const sub = await reg?.pushManager?.getSubscription();
-    if (!sub) return;
-    const base = resolvePushBaseUrl(cfg);
-    if (base) {
-      await fetch(`${base}/push/unsubscribe`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ endpoint: sub.endpoint })
-      }).catch(() => {});
-    }
-    await sub.unsubscribe();
-  } catch {
-    // Ignore cleanup failures
-  }
 }
 
 export async function sendPresenceNotification(title, body) {
