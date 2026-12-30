@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import RadarCanvas from "./components/RadarCanvas";
 import SettingsModal from "./components/SettingsModal";
+import { ThemeSwitch } from "./components/common";
 import { setUiModeFlag } from "./config/featureFlags";
-import { THEME_OPTIONS } from "./config/theme";
 import {
   buildTrailFromRows,
   clearConfig,
@@ -351,18 +351,7 @@ export default function App({
         </div>
 
         <div className="actions">
-          <div className="theme-switch" role="group" aria-label="Theme">
-            {THEME_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                className={`theme-btn ${themePref === opt.value ? "active" : ""}`}
-                onClick={() => onThemeChange?.(opt.value)}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <ThemeSwitch themePref={themePref} onThemeChange={onThemeChange} />
           <button
             type="button"
             className={`btn btn-ghost ${demoMode ? "active" : ""}`}

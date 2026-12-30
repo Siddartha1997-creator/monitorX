@@ -574,10 +574,11 @@ export function buildBackendSettingsSchema() {
         name: "sandboxMode",
         label: "Mode",
         type: "select",
+        format: (val) => (val ? "sandbox" : "live"),
         parse: (val) => val === "sandbox",
         options: [
-          { value: false, label: "Live Appwrite Backend" },
-          { value: true, label: "Local Browser Sandbox" }
+          { value: "live", label: "Live Appwrite Backend" },
+          { value: "sandbox", label: "Local Browser Sandbox" }
         ]
       },
       {

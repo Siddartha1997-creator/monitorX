@@ -23,6 +23,7 @@ export default function JsonForm({
   values,
   onChange,
   onSubmit,
+  asDiv = false,
   className = "",
   header = null,
   footer = null,
@@ -59,7 +60,11 @@ export default function JsonForm({
   };
 
   const renderControl = (field) => {
-    const fieldValue = values[field.name] ?? "";
+    const rawFieldValue = values[field.name];
+    const fieldValue =
+      typeof field.format === "function"
+        ? field.format(rawFieldValue, values)
+        : rawFieldValue ?? "";
     const disabled =
       typeof field.disabled === "function"
         ? Boolean(field.disabled(values))
@@ -276,8 +281,9 @@ export default function JsonForm({
     );
   };
 
+  const Tag = asDiv ? "div" : "form";
   return (
-    <form className={combinedClass} onSubmit={onSubmit}>
+    <Tag className={combinedClass} onSubmit={asDiv ? undefined : onSubmit}>
       {header}
       {(schema?.fields || []).map((field, idx) => renderField(field, idx))}
       {footer}
@@ -294,6 +300,6 @@ export default function JsonForm({
           </button>
         )
       )}
-    </form>
+    </Tag>
   );
 }
